@@ -4835,34 +4835,68 @@ class FeishuAdapter(BasePlatformAdapter):
             request = self._build_reply_message_request(effective_reply_to, body)
             return await self._run_blocking(self._client.im.v1.message.reply, request)
 
-        # For topic/thread messages that fell back from reply→create, use
-        # thread_id as receive_id so the message lands in the topic instead of
-        # the main chat.
+        # Feishu's message-create API has NO ``thread_id`` receive_id_type —
+        # the valid values are open_id / union_id / user_id / email / chat_id.
+        # Posting with ``receive_id_type="thread_id"`` is rejected with
+        # ``99992402 field validation failed`` and the payload is dropped
+        # silently.  Text sends never hit this because they always carry a
+        # reply anchor (reply_to=the user's message); file/audio/video sends
+        # do not, so any topic-routed attachment used to vanish.
+        #
+        # Anchor a topic reply instead: reply to a message in the thread with
+        # ``reply_in_thread=True`` (keeps the payload in the topic), then fall
+        # back to a plain chat send so the payload is never lost.
         _thread_id = (metadata or {}).get("thread_id")
         if _thread_id:
-            body = self._build_create_message_body(
-                receive_id=_thread_id,
-                msg_type=msg_type,
-                content=payload,
-                uuid_value=str(uuid.uuid4()),
-            )
-            request = self._build_create_message_request("thread_id", body)
-        else:
-            receive_id = chat_id
-            receive_id_type = "chat_id"
-            if chat_id.startswith("feishu_user_id:"):
-                receive_id = chat_id.split(":", 1)[1]
-                receive_id_type = "user_id"
-            elif chat_id.startswith("ou_"):
-                receive_id_type = "open_id"
+            anchor = None
+            if isinstance(_thread_id, str) and _thread_id.startswith("om_"):
+                # ``om_*`` is already a message id (Feishu exposes a reply's
+                # root message as the thread id) — reply to it directly.
+                anchor = _thread_id
+            else:
+                # ``omt_*`` topic id: resolve the last message in the topic.
+                anchor = await self._fetch_last_message_in_thread(_thread_id)
+            if anchor:
+                body = self._build_reply_message_body(
+                    content=payload,
+                    msg_type=msg_type,
+                    reply_in_thread=True,
+                    uuid_value=str(uuid.uuid4()),
+                )
+                response = await self._run_blocking(
+                    self._client.im.v1.message.reply,
+                    self._build_reply_message_request(anchor, body),
+                )
+                if self._response_succeeded(response):
+                    return response
+                logger.warning(
+                    "[Feishu] Topic reply send failed for thread %s (code %s); "
+                    "falling back to a chat send",
+                    _thread_id,
+                    getattr(response, "code", None),
+                )
+            else:
+                logger.warning(
+                    "[Feishu] No anchor message found for thread %s; "
+                    "falling back to a chat send",
+                    _thread_id,
+                )
 
-            body = self._build_create_message_body(
-                receive_id=receive_id,
-                msg_type=msg_type,
-                content=payload,
-                uuid_value=str(uuid.uuid4()),
-            )
-            request = self._build_create_message_request(receive_id_type, body)
+        receive_id = chat_id
+        receive_id_type = "chat_id"
+        if chat_id.startswith("feishu_user_id:"):
+            receive_id = chat_id.split(":", 1)[1]
+            receive_id_type = "user_id"
+        elif chat_id.startswith("ou_"):
+            receive_id_type = "open_id"
+
+        body = self._build_create_message_body(
+            receive_id=receive_id,
+            msg_type=msg_type,
+            content=payload,
+            uuid_value=str(uuid.uuid4()),
+        )
+        request = self._build_create_message_request(receive_id_type, body)
         return await self._run_blocking(self._client.im.v1.message.create, request)
 
     @staticmethod

@@ -2608,3 +2608,99 @@ class TestFailureStreakNudge:
         from cron.scheduler import _failure_streak_nudge
         with patch("cron.scheduler.load_config", side_effect=RuntimeError("boom")):
             assert "failed 3 runs" in _failure_streak_nudge(self._job(2))
+
+
+class TestDeliverLiveAdapterOpaqueRawResponse:
+    """Regression: ``SendResult.raw_response`` is adapter-defined.
+
+    Telegram returns a dict (``thread_fallback`` / ``requested_thread_id``),
+    but other adapters hand back a platform SDK object — the Feishu adapter
+    returns lark's ``ReplyMessageResponse``.  The thread-fallback inspection in
+    ``_deliver_result`` probed it with ``.get()`` unguarded, so every
+    thread-targeted cron delivery on such a platform raised
+    ``AttributeError: 'ReplyMessageResponse' object has no attribute 'get'``,
+    aborted the live send, and silently fell back to the standalone path.
+    Only the dict shape can carry the flag; a non-dict must be skipped.
+    """
+
+    class _OpaqueResponse:
+        """Stands in for a platform SDK response (no dict interface at all)."""
+
+        def __init__(self, **fields):
+            self.__dict__.update(fields)
+
+    def _run(self, raw_response):
+        from concurrent.futures import Future
+
+        from gateway.config import Platform
+        from gateway.platforms.base import SendResult
+
+        send_value = SendResult(
+            success=True, message_id="om_sent_1", raw_response=raw_response,
+        )
+        adapter = AsyncMock()
+        adapter.send.return_value = send_value
+
+        pconfig = MagicMock()
+        pconfig.enabled = True
+        mock_cfg = MagicMock()
+        mock_cfg.platforms = {Platform.FEISHU: pconfig}
+
+        loop = MagicMock()
+        loop.is_running.return_value = True
+
+        completed_future = Future()
+        completed_future.set_result(send_value)
+
+        def fake_run_coro(coro, _loop):
+            coro.close()
+            return completed_future
+
+        job = {
+            "id": "feishu-thread-job",
+            "deliver": "origin",
+            # A thread_id makes the post-send thread-fallback inspection run.
+            "origin": {
+                "platform": "feishu",
+                "chat_id": "oc_chat",
+                "thread_id": "omt_topic",
+            },
+        }
+
+        standalone_send = AsyncMock(return_value={"success": True})
+
+        with patch("gateway.config.load_gateway_config", return_value=mock_cfg), \
+             patch("cron.scheduler.load_config", return_value={"cron": {"wrap_response": False}}), \
+             patch("asyncio.run_coroutine_threadsafe", side_effect=fake_run_coro), \
+             patch("tools.send_message_tool._send_to_platform", new=standalone_send):
+            result = _deliver_result(
+                job,
+                "Hello world",
+                adapters={Platform.FEISHU: adapter},
+                loop=loop,
+            )
+        return result, standalone_send
+
+    def test_sdk_object_raw_response_keeps_live_delivery(self):
+        """A non-dict raw_response must not abort the confirmed live send."""
+        result, standalone_send = self._run(self._OpaqueResponse(code=0, msg="ok"))
+
+        assert result is None, f"live delivery should succeed, got: {result!r}"
+        # The live adapter already confirmed delivery — the standalone resend
+        # is what pre-fix code did (duplicate message + warning every run).
+        standalone_send.assert_not_awaited()
+
+    def test_dict_thread_fallback_still_reported(self):
+        """The dict contract is preserved: thread_fallback is still surfaced.
+
+        The dict shape is the only one that can carry the flag, so the
+        configured-thread-missing notice must still fire — reported as a
+        delivery error (visible partial failure), not a silent drop.
+        """
+        result, standalone_send = self._run(
+            {"success": True, "thread_fallback": True, "requested_thread_id": "omt_missing"}
+        )
+
+        assert result is not None and "omt_missing" in result
+        assert "was not found" in result
+        standalone_send.assert_not_awaited()

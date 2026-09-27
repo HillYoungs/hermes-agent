@@ -3005,7 +3005,15 @@ def _deliver_result(job: dict, content: str, adapters=None, loop=None) -> Option
                                 target_errors.append(msg)
                                 adapter_ok = False  # fall through to standalone path
                             elif (
-                                send_raw_response
+                                # ``raw_response`` is adapter-defined: Telegram
+                                # returns a dict carrying thread_fallback /
+                                # requested_thread_id, while other adapters (e.g.
+                                # Feishu) hand back a platform SDK object
+                                # (``ReplyMessageResponse``).  Only the dict shape
+                                # can carry the flag — probing a non-dict with
+                                # ``.get()`` raised AttributeError and dropped the
+                                # entire live delivery to the standalone fallback.
+                                isinstance(send_raw_response, dict)
                                 and thread_id
                                 and send_raw_response.get("thread_fallback")
                             ):

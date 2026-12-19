@@ -1660,6 +1660,7 @@ class FeishuAdapter(BasePlatformAdapter):
     # instead of posting a second message.
 
     _STATUS_CARD_MIN_INTERVAL = 0.4  # seconds between same-card PATCHes (< 5 QPS/message)
+    _STATUS_CARD_TICK_SECONDS = 15.0  # elapsed-time refresh while a tool/API call is silent
     _STATUS_CARD_FINAL_TEXT_LIMIT = 3400  # final-reply chars rendered inside one card
     _STATUS_CARD_CHAIN_LIMIT = 900  # note-line cap for the rendered operation chain
     _STATUS_STEP_ACTIONS = {
@@ -1786,6 +1787,49 @@ class FeishuAdapter(BasePlatformAdapter):
         "read_file": "inspect", "search_files": "inspect", "skill_view": "inspect",
         "write_file": "edit", "patch": "edit", "skill_manage": "edit",
     }
+
+    @staticmethod
+    def _status_card_stop_ticker(st: Dict[str, Any]) -> None:
+        task = st.pop("ticker", None)
+        if task is not None and not task.done():
+            task.cancel()
+
+    async def _status_card_ticker(self, key: str, st: Dict[str, Any]) -> None:
+        """Keep the elapsed-time header ticking while a long tool call produces no events."""
+        try:
+            while True:
+                await asyncio.sleep(self._STATUS_CARD_TICK_SECONDS)
+                cards = self.__dict__.get("_status_cards", {})
+                if cards.get(key) is not st or st["consumed"]:
+                    return
+                async with st["lock"]:
+                    if st["consumed"] or not st.get("message_id"):
+                        return
+                    card = self._render_status_card_progress(st)
+                    payload = json.dumps(card, ensure_ascii=False)
+                    if payload == st["last_render"]:
+                        continue
+                    wait = self._STATUS_CARD_MIN_INTERVAL - (time.monotonic() - st["last_patch"])
+                    if wait > 0:
+                        await asyncio.sleep(wait)
+                    ok = await self._status_card_patch(st["message_id"], card)
+                    if ok:
+                        st["last_patch"] = time.monotonic()
+                        st["last_render"] = payload
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.debug("[Feishu] status card ticker failed", exc_info=True)
+
+    def _status_card_start_ticker(self, key: str, st: Dict[str, Any]) -> None:
+        task = st.get("ticker")
+        if task is not None and not task.done():
+            return
+        task = asyncio.create_task(self._status_card_ticker(key, st))
+        st["ticker"] = task
+        tasks = self.__dict__.setdefault("_status_card_tasks", set())
+        tasks.add(task)
+        task.add_done_callback(tasks.discard)
 
     @classmethod
     def _status_family(cls, entry: Dict[str, Any]) -> str:
@@ -1955,6 +1999,7 @@ class FeishuAdapter(BasePlatformAdapter):
                         st["message_id"], self._render_status_card_retire(st, "⏹ 上一轮已结束"),
                     )
                 if cards.get(key) is st:
+                    self._status_card_stop_ticker(st)
                     cards.pop(key, None)
             st = None
         if st is None:
@@ -1966,6 +2011,8 @@ class FeishuAdapter(BasePlatformAdapter):
             card = self._render_status_card_progress(st)
             payload = json.dumps(card, ensure_ascii=False)
             if payload == st["last_render"]:
+                if st.get("message_id"):
+                    self._status_card_start_ticker(key, st)
                 return SendResult(success=True, message_id=st["message_id"])
             if not st["message_id"]:
                 response = await self._feishu_send_with_retry(
@@ -1978,6 +2025,7 @@ class FeishuAdapter(BasePlatformAdapter):
                 st["message_id"] = result.message_id
                 st["last_patch"] = time.monotonic()
                 st["last_render"] = payload
+                self._status_card_start_ticker(key, st)
                 return SendResult(success=True, message_id=st["message_id"])
             wait = self._STATUS_CARD_MIN_INTERVAL - (time.monotonic() - st["last_patch"])
             if wait > 0:
@@ -1987,6 +2035,7 @@ class FeishuAdapter(BasePlatformAdapter):
                 return SendResult(success=False, error="status card update failed")
             st["last_patch"] = time.monotonic()
             st["last_render"] = payload
+            self._status_card_start_ticker(key, st)
             return SendResult(success=True, message_id=st["message_id"])
 
     async def stop_native_task_card_progress(
@@ -2022,6 +2071,7 @@ class FeishuAdapter(BasePlatformAdapter):
                     st["message_id"], self._render_status_card_retire(st, "⏹ 本轮已结束"),
                 )
                 if cards.get(key) is st:
+                    self._status_card_stop_ticker(st)
                     cards.pop(key, None)
         except asyncio.CancelledError:
             raise
@@ -2062,6 +2112,7 @@ class FeishuAdapter(BasePlatformAdapter):
                 st["consumed"] = False
                 return None
             if cards.get(key) is st:
+                self._status_card_stop_ticker(st)
                 cards.pop(key, None)
             if remainder:
                 result = await self._send_text(chat_id, remainder, reply_to, metadata)

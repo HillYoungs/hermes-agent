@@ -1659,7 +1659,7 @@ class FeishuAdapter(BasePlatformAdapter):
     # the card stopped and the turn's final send() rewrites that card with the final reply
     # instead of posting a second message.
 
-    _STATUS_CARD_MIN_INTERVAL = 0.4  # seconds between same-card PATCHes (< 5 QPS/message)
+    _STATUS_CARD_MIN_INTERVAL = 1.5  # seconds between same-card PATCHes (Feishu 230020 kicks in much earlier than 5 QPS)
     _STATUS_CARD_TICK_SECONDS = 15.0  # elapsed-time refresh while a tool/API call is silent
     _STATUS_CARD_FINAL_TEXT_LIMIT = 3400  # final-reply chars rendered inside one card
     _STATUS_CARD_CHAIN_LIMIT = 900  # note-line cap for the rendered operation chain
@@ -1850,6 +1850,7 @@ class FeishuAdapter(BasePlatformAdapter):
             for item in st.get("entries", []):
                 if str(item.get("stage_key") or "") == stage_key:
                     item["stage_title"] = title
+                    item["stage_title_ai"] = title
                     changed = True
             if not changed or not st.get("message_id"):
                 return
@@ -1945,34 +1946,36 @@ class FeishuAdapter(BasePlatformAdapter):
         return cls._STATUS_FAMILIES.get(tool, tool)
 
     @classmethod
-    def _status_entry_groups(cls, entries: List[Dict[str, Any]], max_per_group: int = 3) -> List[Dict[str, Any]]:
+    def _status_entry_groups(cls, entries: List[Dict[str, Any]], max_per_group: int = 5) -> List[Dict[str, Any]]:
         groups: List[Dict[str, Any]] = []
         for entry in entries:
             stage_key = str(entry.get("stage_key") or "").strip()
             if stage_key:
                 if (groups and groups[-1].get("stage_key") == stage_key
                         and len(groups[-1]["entries"]) < 16):
+                    ai_title = str(entry.get("stage_title_ai") or "").strip()
                     entry_title = str(entry.get("stage_title") or "").strip()
                     current_title = str(groups[-1].get("stage_title") or "").strip()
-                    if entry_title and (not current_title or current_title.endswith("相关操作")) and not entry_title.endswith("相关操作"):
+                    if ai_title:
+                        groups[-1]["stage_title"] = ai_title
+                    elif entry_title and (not current_title or current_title.endswith("相关操作")) and not entry_title.endswith("相关操作"):
                         groups[-1]["stage_title"] = entry_title
                     groups[-1]["entries"].append(entry)
                 else:
                     groups.append({
                         "family": "stage", "stage_key": stage_key,
                         "stage_name": str(entry.get("stage_name") or ""),
-                        "stage_title": str(entry.get("stage_title") or ""),
+                        "stage_title": str(entry.get("stage_title_ai") or entry.get("stage_title") or ""),
                         "entries": [entry],
                     })
                 continue
-            # A step without its own detected target belongs to the phase currently in progress
-            # (e.g. parsing the file fetched for the site we are checking); otherwise fall back
-            # to small same-tool-family groups.
+            # Steps with no detected target join the surrounding phase: either the current
+            # explicit stage, or one coarser mixed group of up to five consecutive steps.
             if groups and groups[-1].get("stage_key"):
                 groups[-1]["entries"].append(entry)
                 continue
             fam = cls._status_family(entry)
-            if (groups and not groups[-1].get("stage_key") and groups[-1]["family"] == fam
+            if (groups and not groups[-1].get("stage_key")
                     and len(groups[-1]["entries"]) < max_per_group):
                 groups[-1]["entries"].append(entry)
             else:
@@ -2001,7 +2004,8 @@ class FeishuAdapter(BasePlatformAdapter):
             label = str(entry.get("label") or entry.get("intent") or "处理操作").strip().replace("\n", " ")
             if len(label) > 14:
                 label = label[:13] + "…"
-            labels.append(label)
+            if not labels or labels[-1] != label:
+                labels.append(label)
         text = "、".join(labels)
         room = cls._STATUS_GROUP_TITLE_MAX - len(suffix)
         if len(text) > room:
@@ -2093,8 +2097,9 @@ class FeishuAdapter(BasePlatformAdapter):
     async def _status_card_patch(self, message_id: str, card: Dict[str, Any]) -> bool:
         if not self._client or not message_id:
             return False
+        self._status_card_rate_limited = False
         payload = json.dumps(card, ensure_ascii=False)
-        for attempt in range(2):
+        for attempt in range(3):
             try:
                 # PATCH /im/v1/messages/:message_id (card content only; the PUT update API
                 # rejects msg_type=interactive with 230001 invalid msg_type).
@@ -2104,9 +2109,16 @@ class FeishuAdapter(BasePlatformAdapter):
                 if self._response_succeeded(response):
                     return True
                 code = getattr(response, "code", None)
-                if code == 230020 and attempt == 0:  # per-message frequency limit
-                    await asyncio.sleep(self._STATUS_CARD_MIN_INTERVAL)
-                    continue
+                if code == 230020:
+                    # Feishu rate-limits per-message card PATCHes harder than the documented
+                    # 5 QPS. Retry with backoff; if still throttled, leave the card as-is and
+                    # let the next event/ticker draw it — never kill the card lane for the turn.
+                    if attempt < 2:
+                        await asyncio.sleep(1.5 * (attempt + 1))
+                        continue
+                    self._status_card_rate_limited = True
+                    logger.info("[Feishu] status card update throttled (230020); will retry on next update")
+                    return False
                 logger.warning(
                     "[Feishu] status card update rejected: code=%s msg=%s",
                     code, getattr(response, "msg", None),
@@ -2114,7 +2126,7 @@ class FeishuAdapter(BasePlatformAdapter):
                 return False
             except Exception as exc:
                 logger.warning("[Feishu] status card update error: %s", exc)
-                if attempt == 0:
+                if attempt < 2:
                     await asyncio.sleep(self._STATUS_CARD_MIN_INTERVAL)
                     continue
         return False
@@ -2175,6 +2187,9 @@ class FeishuAdapter(BasePlatformAdapter):
                 await asyncio.sleep(wait)
             ok = await self._status_card_patch(st["message_id"], card)
             if not ok:
+                if getattr(self, "_status_card_rate_limited", False):
+                    # Throttled, not broken: keep the lane alive and redraw on the next event/tick.
+                    return SendResult(success=True, message_id=st["message_id"])
                 return SendResult(success=False, error="status card update failed")
             st["last_patch"] = time.monotonic()
             st["last_render"] = payload

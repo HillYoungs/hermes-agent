@@ -1001,110 +1001,248 @@ class TurnRunner:
 
     @staticmethod
     def _native_tool_label(tool_name: str, args: Any) -> str:
-        """Short Chinese action label for collapsed status-card rows (no paths/commands/code)."""
+        """Specific short Chinese label for collapsed status-card rows (what/on what, no raw commands)."""
         name = str(tool_name or "tool").strip() or "tool"
         a = args if isinstance(args, dict) else {}
 
         def txt(*keys: str) -> str:
             for k in keys:
                 v = a.get(k)
+                if isinstance(v, (list, tuple)) and v:
+                    v = v[0]
                 if isinstance(v, str) and v.strip():
                     return v.strip()
             return ""
 
-        static = {
-            "session_search": "查询历史会话", "web_search": "搜索网络资料",
-            "anysearch": "搜索网络资料", "web_extract": "读取网页内容",
-            "read_file": "读取文件内容", "write_file": "写入文件",
-            "patch": "修改文件内容", "search_files": "查找文件内容",
-            "skill_view": "查看技能说明", "skill_manage": "更新技能配置",
-            "skills_list": "查看技能列表", "memory": "更新长期记忆",
-            "delegate_task": "委派子代理处理", "vision_analyze": "分析图片内容",
-            "browser_navigate": "打开网页", "browser_snapshot": "读取页面内容",
-            "browser_click": "点击页面元素", "browser_type": "填写网页表单",
-            "browser_console": "检查页面脚本", "clarify": "向你确认需求",
-            "text_to_speech": "生成语音消息", "todo_list": "更新任务清单",
-            "process_manage": "查看后台进程", "cronjob_manage": "管理定时任务",
-            "feishu_doc_read": "读取飞书文档",
-        }
-        if name in static:
-            return static[name]
+        def focus(raw: Any) -> str:
+            pth = str(raw or "").strip().replace("\\", "/")
+            if not pth:
+                return ""
+            low = pth.lower()
+            base = pth.rstrip("/").rsplit("/", 1)[-1]
+            if "gateway.log" in low or "/logs/" in low or "errors.log" in low or "agent.log" in low:
+                return "运行日志"
+            if "config.yaml" in low or "/config/" in low:
+                return "Hermes 配置文件"
+            if "feishu" in low and "adapter" in low:
+                return "飞书适配器代码"
+            if "run_turn_runner" in low:
+                return "任务卡片进度代码"
+            if "turn_tool_round" in low:
+                return "工具调用状态代码"
+            if "state.db" in low or base.endswith((".sqlite", ".db")):
+                return "会话数据库"
+            if base.endswith(".py"):
+                return f"{base} 代码"
+            if base.endswith((".md", ".txt")):
+                return f"{base} 文档"
+            if base.endswith((".yaml", ".yml", ".json", ".toml", ".ini")):
+                return f"{base} 配置"
+            return base
+
+        def common_focus(*raws: Any) -> str:
+            for raw in raws:
+                f = focus(raw)
+                if f:
+                    return f
+            return ""
+
+        def brand_of(raw: Any) -> str:
+            m = re.search(r"(?:https?://)?(?:www\.)?([a-z0-9][a-z0-9.-]*\.[a-z]{2,})", str(raw or "").lower())
+            if not m:
+                return ""
+            root = m.group(1).split(".")[-2]
+            aliases = {"5sim": "5SIM", "smspool": "SMSPool", "herosms": "HeroSMS", "grizzlysms": "GrizzlySMS"}
+            return aliases.get(root, root.capitalize())
+
+        def topic(raw: Any, n: int = 16) -> str:
+            t = str(raw or "").strip()
+            t = re.sub(r"https?://\S+", " ", t)
+            t = re.sub(r"[「」『』“”\"'`]", "", t)
+            t = re.sub(r"\s+", " ", t).strip(" ，,。；;：:")
+            return t[:n].rstrip() + ("…" if len(t) > n else "")
+
+        def service_of(raw: str) -> str:
+            low = str(raw or "").lower()
+            if "hermes-gateway" in low or "hermes_gateway" in low:
+                return "网关服务"
+            m = re.search(r"(?:systemctl|journalctl)[^\n]*?(?:-u\s+)?([a-z0-9@_.-]+\.service)\b", low)
+            if m:
+                return m.group(1).replace(".service", "")
+            return "系统服务"
+
+        if name == "read_file":
+            f = common_focus(txt("path"), txt("file_path"))
+            return f"查看 {f}" if f else "查看文件内容"
+        if name == "write_file":
+            f = common_focus(txt("path"), txt("file_path"))
+            return f"写入 {f}" if f else "写入文件"
+        if name == "patch":
+            f = common_focus(txt("path"), txt("file_path"))
+            return f"修改 {f}" if f else "修改文件内容"
+        if name == "search_files":
+            f = common_focus(txt("path"))
+            return f"在 {f} 中搜索" if f else "搜索相关代码和文件"
+        if name == "session_search":
+            q = topic(txt("query", "search_query", "q"), 12)
+            return f"查询历史会话「{q}」" if q else "查询历史会话记录"
+        if name in ("web_search", "anysearch"):
+            qraw = txt("query", "q", "keyword")
+            b = brand_of(qraw)
+            if b:
+                return f"搜索 {b} 相关信息"
+            q = topic(qraw, 14)
+            return f"搜索「{q}」" if q else "搜索网络资料"
+        if name == "web_extract":
+            b = brand_of(txt("urls", "url"))
+            return f"读取 {b} 网页内容" if b else "读取网页内容"
+        if name == "skill_view":
+            nm = txt("name")
+            return f"查看技能 {nm}" if nm else "查看技能说明"
+        if name == "skill_manage":
+            nm = txt("name")
+            return f"更新技能 {nm}" if nm else "更新技能配置"
+        if name == "skills_list":
+            return "查看可用技能列表"
+        if name == "memory":
+            return "更新长期记忆"
+        if name == "delegate_task":
+            goal = topic(txt("goal"), 12)
+            return f"委派子任务「{goal}」" if goal else "委派子代理处理"
+        if name == "vision_analyze":
+            return "分析图片内容"
+        if name == "browser_navigate":
+            b = brand_of(txt("url"))
+            return f"打开 {b} 网页" if b else "打开网页"
+        if name == "browser_snapshot":
+            return "读取当前页面内容"
+        if name == "browser_click":
+            return "点击页面元素"
+        if name == "browser_type":
+            return "填写网页表单"
+        if name == "browser_console":
+            return "检查页面脚本输出"
+        if name == "clarify":
+            return "向你确认需求"
+        if name == "text_to_speech":
+            return "生成语音消息"
+        if name == "todo_list":
+            return "更新任务清单"
+        if name == "process_manage":
+            return "查看后台进程"
+        if name == "cronjob_manage":
+            return "管理定时任务"
+        if name == "feishu_doc_read":
+            return "读取飞书文档"
         if name.startswith("feishu_drive_"):
             return "查看飞书文档评论"
         if name.startswith("mcp__amap__"):
             return "查询地图地点信息"
         if name.startswith("mcp__siyuan_note__"):
-            return "访问知识库笔记"
+            return "访问思源知识库笔记"
         if name.startswith("mcp__xiaohongshu__"):
             return "读取小红书内容"
         if name.startswith("mcp__ssh_mcp_server__"):
+            cmd = str(txt("command", "cmd") or "")
             return "在远程服务器执行操作"
-        if name in ("execute_code", "terminal"):
-            if name == "execute_code":
-                low = txt("code").lower()
-                if "sqlite3" in low:
-                    return "用脚本查询本地数据"
-                if "hermes" in low:
-                    return "用脚本检查运行状态"
-                if "curl" in low or "urllib" in low or "requests." in low:
-                    return "用脚本请求接口"
-                if "json" in low:
-                    return "用脚本核对本地数据"
-                return "运行脚本处理数据"
-            cmd = txt("command", "cmd")
+
+        def terminal_label(cmd: str) -> str:
             low = cmd.lower()
+            if re.search(r"\badb\b", low):
+                if "logcat" in low:
+                    return "查看手机运行日志"
+                if "install" in low:
+                    return "安装应用到手机"
+                if "reboot" in low:
+                    return "重启手机"
+                if re.search(r"\bpush\b|\bpull\b", low):
+                    return "传输手机文件"
+                if "devices" in low or "get-state" in low or "connect" in low:
+                    return "检查手机 ADB 连接"
+                if "wireless" in low or "tcpip" in low or "settings" in low:
+                    return "检查手机无线调试设置"
+                return "操作手机 ADB"
             if "systemctl" in low:
-                if any(v in low for v in ("restart", "start", "stop", "enable", "disable")):
-                    return "调整系统服务" if "status" not in low else "检查系统服务状态"
-                return "检查系统服务状态"
+                svc = service_of(cmd)
+                if any(v in low for v in ("restart", "start", "stop", "enable", "disable", "reload")):
+                    if "restart" in low:
+                        return f"重启{svc}"
+                    if "reload" in low:
+                        return f"重载{svc}配置"
+                    return f"调整{svc}"
+                return f"检查{svc}状态"
             if "journalctl" in low:
-                return "查看服务日志"
-            if "<<" in cmd:
+                return f"查看{service_of(cmd)}运行日志"
+            if "<<'" in cmd or '<<"' in cmd or "<<" in cmd:
                 body = cmd.split("\n", 1)[1] if "\n" in cmd else cmd
                 blow = body.lower()
                 if "sqlite3" in blow:
-                    return "用脚本查询本地数据"
-                if "hermes" in blow:
-                    return "用脚本检查运行状态"
+                    return "查询本机会话数据库" if "state.db" in blow else "查询本地数据库"
+                if re.search(r"\badb\b", blow):
+                    return terminal_label(body)
                 if "journalctl" in blow or "systemctl" in blow:
-                    return "用脚本检查服务状态"
-                if "curl" in blow or "urllib" in blow or "requests." in blow:
-                    return "用脚本请求接口"
+                    return f"检查{service_of(body)}状态"
+                if "curl" in blow or "urllib" in blow or "requests." in blow or "reqwest" in blow:
+                    return f"请求 {brand_of(body)} 接口" if brand_of(body) else "请求网络接口"
+                if "hermes" in blow:
+                    return "检查 Hermes 运行状态"
                 if "json" in blow:
-                    return "用脚本核对本地数据"
+                    return "核对本地数据"
+                if re.search(r"open\([^)]*['\"]w|write_text|>>|'>'|">"", blow):
+                    return "用脚本修改本地文件"
                 return "运行脚本处理数据"
             if "sqlite3" in low:
-                return "查询本地数据库"
-            if "curl " in low or low.startswith("curl"):
-                return "请求接口检查服务"
-            if "pytest" in low or "npm test" in low or "pnpm test" in low or "go test" in low:
+                return "查询本机会话数据库" if "state.db" in low else "查询本地数据库"
+            if low.startswith("curl") or "curl " in low:
+                b = brand_of(cmd)
+                return f"请求 {b} 接口" if b else "请求接口检查服务"
+            if any(k in low for k in ("pytest", "npm test", "pnpm test", "go test", "cargo test")):
                 return "运行测试验证改动"
             if re.search(r"\bgit\b", low):
-                if re.search(r"git\s+(commit|add)\b", low):
-                    return "提交本地改动"
+                if re.search(r"git\s+(commit|add|stash)\b", low):
+                    return "提交本地代码改动"
                 if re.search(r"git\s+push\b", low):
-                    return "推送远端代码"
+                    return "推送代码到远端"
                 if re.search(r"git\s+(fetch|pull)\b", low):
-                    return "拉取远端更新"
+                    return "拉取远端代码更新"
                 if re.search(r"git\s+(checkout|switch|branch)\b", low):
-                    return "切换或查看分支"
+                    return "查看或切换代码分支"
                 return "检查代码仓库状态"
             if re.search(r"\b(rg|grep|ag)\b", low):
-                return "搜索文本内容"
-            if re.search(r"^\s*(ls|find|tree|du|df)\b", low):
+                files = re.findall(r"[\w./~-]+\.(?:py|md|ya?ml|json|txt|log|sh|dart|js|ts)\b", low)
+                if files:
+                    return f"在 {focus(files[0])} 中搜索关键词"
+                return "搜索命令输出中的关键词"
+            if re.search(r"^\s*df\b", low):
+                return "检查磁盘剩余空间"
+            if re.search(r"^\s*free\b", low):
+                return "检查内存占用"
+            if re.search(r"^\s*(ps|pgrep|top)\b", low):
+                return "检查相关进程"
+            if re.search(r"^\s*(ss|netstat|lsof)\b", low):
+                return "检查端口占用"
+            if re.search(r"^\s*(ls|find|tree|du)\b", low):
                 return "查看目录文件"
             if re.search(r"^\s*(cat|head|tail|sed|wc|stat|file)\b", low):
+                files = re.findall(r"[\w./~-]+\.(?:py|md|ya?ml|json|txt|log|sh|dart|js|ts|conf)\b", low)
+                if files:
+                    return f"查看 {focus(files[0])}"
                 return "查看文件内容"
             if re.search(r"^\s*(cp|mv|rm|mkdir|chmod|chown|ln|tar|zip|unzip)\b", low):
                 return "整理文件"
             if re.search(r"^\s*(python|node|bash|sh|zsh)\b", low):
-                return "运行脚本"
-            return "执行系统命令"
-        return "调用工具处理"
+                return "运行脚本处理数据"
+            return "完成终端操作"
+
+        if name == "terminal":
+            return terminal_label(txt("command", "cmd"))
+        if name == "execute_code":
+            return terminal_label(txt("code"))
+        return "处理相关操作"
 
     @staticmethod
     def _native_tool_stage(tool_name: str, args: Any) -> "tuple[str, str, str]":
-        """Detect the task target (site/product) so status-card groups follow one phase each."""
+        """Detect the current work target so collapsed groups merge a whole phase (site, service, file, query)."""
         def flatten(value: Any, depth: int = 0) -> str:
             if depth > 3:
                 return ""
@@ -1123,6 +1261,24 @@ class TurnRunner:
         if not raw.strip():
             return "", "", ""
         low = raw.lower()
+        a = args if isinstance(args, dict) else {}
+        name = str(tool_name or "").strip()
+
+        def first_text(*keys: str) -> str:
+            for k in keys:
+                v = a.get(k)
+                if isinstance(v, (list, tuple)) and v:
+                    v = v[0]
+                if isinstance(v, str) and v.strip():
+                    return v.strip()
+            return ""
+
+        def clean_topic(value: str, n: int = 18) -> str:
+            t = re.sub(r"https?://\S+", " ", str(value or ""))
+            t = re.sub(r"[「」『』“”\"'`]", "", t)
+            t = re.sub(r"\s+", " ", t).strip(" ，,。；;：:")
+            return t[:n].rstrip()
+
         skip = {
             "github.com", "raw.githubusercontent.com", "githubusercontent.com", "google.com",
             "baidu.com", "bing.com", "feishu.cn", "larksuite.com", "npmjs.com", "pypi.org",
@@ -1137,7 +1293,7 @@ class TurnRunner:
         pretty = {"5sim": "5SIM", "smspool": "SMSPool", "herosms": "HeroSMS", "grizzlysms": "GrizzlySMS"}
         for host in hosts:
             h = host.strip(".")
-            if h in skip or any(h.endswith("." + s) for s in skip):
+            if h in skip or any(h.endswith("." + x) for x in skip):
                 continue
             parts = h.split(".")
             if len(parts) < 2:
@@ -1161,6 +1317,46 @@ class TurnRunner:
             else:
                 title = f"{brand} 相关操作"
             return key, brand, title
+
+        # Phone ADB work: one phase for the device regardless of how many adb/systemctl steps.
+        if re.search(r"\badb\b", low) or "无线调试" in raw or ("wireless" in low and "debug" in low):
+            return "dev:phone", "手机 ADB", "检查手机 ADB 与网络状态"
+
+        if "hermes-gateway" in low or "hermes_gateway" in low:
+            return "svc:hermes-gateway", "Hermes 网关服务", "检查 Hermes 网关服务"
+        if "/root/.hermes/logs" in low or "gateway.log" in low or "errors.log" in low or "agent.log" in low:
+            return "logs:hermes", "运行日志", "查看 Hermes 运行日志"
+        if "config.yaml" in low or "/root/.hermes/config" in low:
+            return "cfg:hermes", "Hermes 配置", "检查 Hermes 配置文件"
+        if "state.db" in low or (re.search(r"\bsqlite3\b", low) and "select" in low):
+            return "db:hermes-state", "会话数据库", "查询本机会话数据库"
+
+        # Status-card / gateway code edits: group all files touched by the same code task.
+        if any(k in low for k in ("status_card", "task card", "任务卡片", "状态卡片", "feishu/adapter", "plugins/platforms/feishu", "run_turn_runner", "native_tool_stage", "turn_tool_round")):
+            return "repo:feishu-card", "状态卡片", "调整飞书状态卡片"
+        if "photo_organizer" in low or "photo organizer" in raw or "选片" in raw:
+            return "proj:photo-organizer", "选片 App", "开发选片 App"
+        if "/root/hermes-agent" in low or re.search(r"(?:^|\s)(?:gateway|agent|plugins|hermes_cli|tools|cron|tui_gateway)/[a-z0-9_/]+\.py\b", low):
+            return "repo:hermes", "Hermes 代码", "调整 Hermes 代码"
+
+        if name in ("skill_view", "skill_manage"):
+            skill_name = first_text("name")
+            if skill_name:
+                key = "skill:" + re.sub(r"[^a-z0-9_.-]", "", skill_name.lower())
+                verb = "查看" if name == "skill_view" else "更新"
+                return key, skill_name, f"{verb}技能 {skill_name}"
+
+        if name in ("web_search", "anysearch", "web_extract"):
+            q = clean_topic(first_text("query", "q", "keyword", "urls", "url"))
+            if q:
+                key = "q:" + re.sub(r"[^a-z0-9\u4e00-\u9fff]+", "-", q.lower()).strip("-")
+                return key, q, f"搜索「{q}」"
+
+        if name == "session_search":
+            q = clean_topic(first_text("query", "search_query", "q"), 14)
+            if q:
+                key = "hist:" + re.sub(r"[^a-z0-9\u4e00-\u9fff]+", "-", q.lower()).strip("-")
+                return key, q, f"查询历史会话「{q}」"
         return "", "", ""
 
     def native_tool_start_callback(self, call_id, tool_name, args):

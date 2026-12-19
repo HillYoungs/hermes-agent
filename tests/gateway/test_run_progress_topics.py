@@ -1155,7 +1155,10 @@ async def test_slack_native_progress_correlates_concurrent_duplicate_tools_by_id
     )
     assert second_completed["metadata"]["recipient_team_id"] == "T1"
     assert second_completed["metadata"]["recipient_user_id"] == "U1"
-    assert adapter.native_updates[-1]["tasks"] == [
+    assert [
+        {"id": t["id"], "title": t["title"], "status": t["status"]}
+        for t in adapter.native_updates[-1]["tasks"]
+    ] == [
         {
             "id": "call-a",
             "title": "web_search - alpha",
@@ -1167,6 +1170,7 @@ async def test_slack_native_progress_correlates_concurrent_duplicate_tools_by_id
             "status": "error",
         },
     ]
+    assert all(t.get("result") for t in adapter.native_updates[-1]["tasks"])
     assert adapter.sent == []
     assert adapter.native_stops == 1
 

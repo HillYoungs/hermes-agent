@@ -66,6 +66,7 @@ _LARK_SDK_IMPORTS = (
         "CreateFileRequest", "CreateFileRequestBody", "CreateImageRequest", "CreateImageRequestBody",
         "CreateMessageRequest", "CreateMessageRequestBody", "GetChatRequest", "GetMessageRequest",
         "DeleteMessageRequest", "GetMessageResourceRequest", "P2ImMessageMessageReadV1",
+        "PatchMessageRequest", "PatchMessageRequestBody",
         "ReplyMessageRequest", "ReplyMessageRequestBody",
         "UpdateMessageRequest", "UpdateMessageRequestBody",
     )),
@@ -1661,18 +1662,19 @@ class FeishuAdapter(BasePlatformAdapter):
     _STATUS_CARD_MIN_INTERVAL = 0.4  # seconds between same-card PATCHes (< 5 QPS/message)
     _STATUS_CARD_FINAL_TEXT_LIMIT = 3400  # final-reply chars rendered inside one card
     _STATUS_CARD_CHAIN_LIMIT = 900  # note-line cap for the rendered operation chain
-    _STATUS_CARD_STAGE_LABELS = {
-        "terminal": "执行命令", "execute_code": "运行代码",
-        "read_file": "读文件", "search_files": "查文件",
-        "write_file": "写文件", "patch": "修改文件",
-        "web_search": "查资料", "web_extract": "查资料", "anysearch": "查资料",
-        "browser_navigate": "浏览网页", "browser_snapshot": "浏览网页",
-        "browser_click": "浏览网页", "browser_type": "浏览网页",
-        "browser_console": "浏览网页",
+    _STATUS_STEP_ACTIONS = {
+        "web_search": "搜索", "web_extract": "查阅资料", "anysearch": "搜索",
+        "terminal": "运行", "execute_code": "运行脚本",
+        "read_file": "读文件", "write_file": "写文件", "patch": "改文件",
+        "search_files": "查找", "browser_navigate": "打开网页",
+        "browser_snapshot": "看页面", "browser_click": "点页面",
+        "browser_type": "填表单", "browser_console": "看页面脚本",
         "vision_analyze": "看图", "delegate_task": "子代理处理",
-        "memory": "更新记忆", "skill_manage": "维护技能", "skill_view": "查技能",
-        "clarify": "向你确认", "cronjob_manage": "定时任务",
-        "text_to_speech": "生成语音", "feishu_doc_read": "读文档",
+        "memory": "更新记忆", "skill_view": "看技能", "skill_manage": "改技能",
+        "skills_list": "列技能", "clarify": "向你确认",
+        "cronjob_manage": "管理定时任务", "text_to_speech": "生成语音",
+        "feishu_doc_read": "读文档", "todo_list": "更新任务清单",
+        "session_search": "翻历史会话", "process_manage": "管理进程",
     }
 
     def native_task_cards_enabled(self) -> bool:
@@ -1711,9 +1713,16 @@ class FeishuAdapter(BasePlatformAdapter):
         return st
 
     @classmethod
-    def _status_stage_label(cls, title: Any) -> str:
-        tool = str(title or "").strip().split(" - ", 1)[0].strip() or "工具"
-        return cls._STATUS_CARD_STAGE_LABELS.get(tool, tool)
+    def _status_step_intent(cls, tool: str, preview: str) -> str:
+        """Describe a step's intent from its tool name + argument preview."""
+        tool = str(tool or "").strip() or "工具"
+        preview = str(preview or "").strip()
+        action = cls._STATUS_STEP_ACTIONS.get(tool, tool)
+        if not preview:
+            return action
+        if len(preview) > 64:
+            preview = preview[:61].rstrip() + "..."
+        return f"{action}：{preview}"
 
     def _status_card_merge(self, st: Dict[str, Any], tasks: Any) -> None:
         for task in tasks or []:
@@ -1725,42 +1734,27 @@ class FeishuAdapter(BasePlatformAdapter):
             status = str(task.get("status") or "in_progress")
             if status not in {"in_progress", "complete", "error"}:
                 status = "in_progress"
-            label = self._status_stage_label(task.get("title"))
+            raw_title = str(task.get("title") or "").strip()
+            tool, _sep, preview = raw_title.partition(" - ")
+            intent = self._status_step_intent(tool, preview)
+            result = str(task.get("result") or "").strip()
             entry = st["entries_by_id"].get(tid)
             if entry is None:
-                entry = {"id": tid, "label": label, "status": status}
+                entry = {"id": tid, "intent": intent, "status": status, "result": result}
                 st["entries_by_id"][tid] = entry
                 st["entries"].append(entry)
                 if len(st["entries"]) > 60:
                     dropped = st["entries"].pop(0)
                     st["entries_by_id"].pop(dropped["id"], None)
             else:
-                if label:
-                    entry["label"] = label
+                if preview and intent:
+                    entry["intent"] = intent
+                if result:
+                    entry["result"] = result
                 entry["status"] = status
 
     @staticmethod
-    def _status_segments(entries: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-        """Coalesce consecutive same-stage entries into one segment (append-only chain)."""
-        segs: List[Dict[str, Any]] = []
-        for entry in entries:
-            label = entry["label"]
-            if segs and segs[-1]["label"] == label:
-                segs[-1]["statuses"].append(entry["status"])
-            else:
-                segs.append({"label": label, "statuses": [entry["status"]]})
-        return segs
-
-    @staticmethod
-    def _seg_status(statuses: List[str]) -> str:
-        if "in_progress" in statuses:
-            return "in_progress"
-        if "error" in statuses:
-            return "error"
-        return "complete"
-
-    @staticmethod
-    def _seg_icon(status: str) -> str:
+    def _status_icon(status: str) -> str:
         return {"in_progress": "⏳", "complete": "✅", "error": "❌"}.get(status, "⏳")
 
     @staticmethod
@@ -1771,27 +1765,34 @@ class FeishuAdapter(BasePlatformAdapter):
             "elements": elements,
         }
 
-    def _status_chain_body(self, st: Dict[str, Any]) -> str:
-        segs = self._status_segments(st["entries"])
-        lines = []
-        for seg in segs:
-            status = self._seg_status(seg["statuses"])
-            count = len(seg["statuses"])
-            suffix = f" ×{count}" if count > 1 else ""
-            lines.append(f"▸ {seg['label']}{suffix} {self._seg_icon(status)}")
+    def _status_chain_body(self, st: Dict[str, Any], *, limit: int = 10, with_result: bool = True) -> str:
+        entries = st["entries"]
+        hidden = max(0, len(entries) - limit)
+        lines: List[str] = []
+        if hidden:
+            lines.append(f"…前面还有 {hidden} 步")
+        for entry in entries[hidden:]:
+            status = entry["status"]
+            line = f"▸ {entry['intent']} {self._status_icon(status)}"
+            if with_result and status != "in_progress" and entry.get("result"):
+                line += f" · {entry['result']}"
+            lines.append(line)
         return "\n".join(lines)
 
     def _render_status_card_progress(self, st: Dict[str, Any]) -> Dict[str, Any]:
-        segs = self._status_segments(st["entries"])
+        entries = st["entries"]
         elapsed = max(0, int(time.monotonic() - st["started"]))
-        in_progress = [s for s in segs if self._seg_status(s["statuses"]) == "in_progress"]
-        errored = [s for s in segs if self._seg_status(s["statuses"]) == "error"]
-        if in_progress:
-            summary, color = f"⏳ 正在{in_progress[-1]['label']}…", "blue"
+        active = [e for e in entries if e["status"] == "in_progress"]
+        errored = [e for e in entries if e["status"] == "error"]
+        if active:
+            head = active[-1]["intent"]
+            if len(head) > 36:
+                head = head[:35] + "…"
+            summary, color = f"⏳ 正在{head}", "blue"
         elif errored:
             summary, color = "⚠️ 步骤出错，继续处理…", "orange"
-        elif segs:
-            summary, color = "✅ 操作完成，正在整理回复…", "turquoise"
+        elif entries:
+            summary, color = "✅ 步骤做完了，正在整理回复…", "turquoise"
         else:
             summary, color = "⏳ 处理中…", "blue"
         summary = f"{summary} · 已用 {elapsed}s"
@@ -1807,9 +1808,9 @@ class FeishuAdapter(BasePlatformAdapter):
         return self._status_card_json(summary, "grey", [{"tag": "markdown", "content": body}])
 
     def _render_status_card_final(self, st: Dict[str, Any], text: str) -> Dict[str, Any]:
-        segs = self._status_segments(st["entries"])
+        entries = st["entries"]
         elapsed = max(0, int(time.monotonic() - st["started"]))
-        has_error = any(self._seg_status(s["statuses"]) == "error" for s in segs)
+        has_error = any(e["status"] == "error" for e in entries)
         if has_error:
             summary, color = f"⚠️ 已完成（有步骤出错） · 用时 {elapsed}s", "orange"
         else:
@@ -1817,14 +1818,11 @@ class FeishuAdapter(BasePlatformAdapter):
         elements: List[Dict[str, Any]] = [
             {"tag": "markdown", "content": text or "（无文字回复）"},
         ]
-        if segs:
+        if entries:
             parts = []
-            for seg in segs:
-                status = self._seg_status(seg["statuses"])
-                if status == "in_progress":
-                    status = "complete"  # a final reply exists: the step is over
-                count = len(seg["statuses"])
-                parts.append(f"{seg['label']}{self._seg_icon(status)}" + (f"×{count}" if count > 1 else ""))
+            for entry in entries:
+                icon = "❌" if entry["status"] == "error" else "✅"
+                parts.append(f"{entry['intent']} {icon}")
             chain = " → ".join(parts)
             if len(chain) > self._STATUS_CARD_CHAIN_LIMIT:
                 chain = chain[: self._STATUS_CARD_CHAIN_LIMIT - 1] + "…"
@@ -1841,22 +1839,24 @@ class FeishuAdapter(BasePlatformAdapter):
         payload = json.dumps(card, ensure_ascii=False)
         for attempt in range(2):
             try:
-                body = self._build_update_message_body(msg_type="interactive", content=payload)
-                request = self._build_update_message_request(message_id=message_id, request_body=body)
-                response = await self._run_blocking(self._client.im.v1.message.update, request)
+                # PATCH /im/v1/messages/:message_id (card content only; the PUT update API
+                # rejects msg_type=interactive with 230001 invalid msg_type).
+                body = self._build_patch_message_body(content=payload)
+                request = self._build_patch_message_request(message_id=message_id, request_body=body)
+                response = await self._run_blocking(self._client.im.v1.message.patch, request)
                 if self._response_succeeded(response):
                     return True
                 code = getattr(response, "code", None)
                 if code == 230020 and attempt == 0:  # per-message frequency limit
                     await asyncio.sleep(self._STATUS_CARD_MIN_INTERVAL)
                     continue
-                logger.debug(
+                logger.warning(
                     "[Feishu] status card update rejected: code=%s msg=%s",
                     code, getattr(response, "msg", None),
                 )
                 return False
             except Exception as exc:
-                logger.debug("[Feishu] status card update error: %s", exc)
+                logger.warning("[Feishu] status card update error: %s", exc)
                 if attempt == 0:
                     await asyncio.sleep(self._STATUS_CARD_MIN_INTERVAL)
                     continue
@@ -4396,6 +4396,14 @@ class FeishuAdapter(BasePlatformAdapter):
     @staticmethod
     def _build_update_message_request(message_id: str, request_body: Any) -> Any:
         return _sdk_build(UpdateMessageRequest, message_id=message_id, request_body=request_body)
+
+    @staticmethod
+    def _build_patch_message_body(*, content: str) -> Any:
+        return _sdk_build(PatchMessageRequestBody, content=content)
+
+    @staticmethod
+    def _build_patch_message_request(message_id: str, request_body: Any) -> Any:
+        return _sdk_build(PatchMessageRequest, message_id=message_id, request_body=request_body)
 
     @staticmethod
     def _build_delete_message_request(message_id: str) -> Any:

@@ -350,10 +350,14 @@ class TurnRunner:
             lines = [f"- {t['title']} - {labels.get(t['status'], t['status'])}" for t in self.visible_tasks()]
             return "Hermes is working\n" + "\n".join(lines)
 
-        def _upsert(self, call_id: str, title: str) -> Dict[str, str]:
+        def _upsert(self, call_id: str, title: str, result: str = "") -> Dict[str, str]:
             if call_id not in self.tasks:
                 self.task_order.append(call_id)
-            self.tasks[call_id] = {"id": call_id, "title": self._compact(title), "status": "in_progress"}
+            existing = self.tasks.get(call_id) or {}
+            self.tasks[call_id] = {
+                "id": call_id, "title": self._compact(title), "status": "in_progress",
+                "result": self._compact(result, 120) if result else str(existing.get("result") or ""),
+            }
             return self.tasks[call_id]
 
         def apply_event(self, raw: Any) -> bool:
@@ -373,6 +377,9 @@ class TurnRunner:
             # of guessing a same-name pending call.
             task = self.tasks.get(call_id) or self._upsert(call_id, tool_name)
             task["status"] = "error" if raw.get("is_error") else "complete"
+            result_text = str(raw.get("result") or "").strip()
+            if result_text:
+                task["result"] = self._compact(result_text, 120)
             return True
 
     async def _task_card_send_or_edit_fallback(self, st) -> None:
@@ -799,6 +806,42 @@ class TurnRunner:
             "preview": build_tool_preview(name, args or {}, max_len=64) or "",
         })
 
+    @staticmethod
+    def _native_tool_result_summary(tool_name: str, result: Any) -> str:
+        """One-line human result summary for a status card (never the full result)."""
+        from agent.display import _detect_tool_failure
+        try:
+            is_error, suffix = _detect_tool_failure(tool_name, result)
+        except Exception:
+            is_error, suffix = False, ""
+        if is_error:
+            detail = str(suffix or "").strip("[] ").strip()
+            return f"失败：{detail}"[:80] if detail else "失败"
+        data = result
+        if isinstance(data, str) and data[:1] in "{[":
+            try:
+                data = json.loads(data)
+            except Exception:
+                data = result
+        if isinstance(data, dict):
+            for key in ("output", "content", "text", "result", "message"):
+                value = data.get(key)
+                if isinstance(value, str) and value.strip():
+                    data = value
+                    break
+            else:
+                if isinstance(data.get("results"), list):
+                    return f"返回 {len(data['results'])} 条结果"
+                if isinstance(data.get("files"), list):
+                    return f"涉及 {len(data['files'])} 个文件"
+                return "已完成"
+        if isinstance(data, list):
+            return f"返回 {len(data)} 项"
+        text = re.sub(r"\s+", " ", str(data or "")).strip()
+        if not text:
+            return "已完成"
+        return text if len(text) <= 60 else text[:57].rstrip() + "..."
+
     def native_tool_complete_callback(self, call_id, tool_name, args, result):
         """Queue the matching native completion using the real tool-call ID."""
         if not self._native_card_gate():
@@ -807,7 +850,8 @@ class TurnRunner:
         name = str(tool_name or "tool")
         is_error, _ = _detect_tool_failure(name, result)
         self._ctx.progress_queue.put({
-            "type": "tool.completed", "tool_call_id": str(call_id or ""), "tool_name": name, "is_error": bool(is_error),
+            "type": "tool.completed", "tool_call_id": str(call_id or ""), "tool_name": name,
+            "is_error": bool(is_error), "result": self._native_tool_result_summary(name, result),
         })
 
     def combined_tool_start_callback(self, call_id, tool_name, args):

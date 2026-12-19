@@ -1739,12 +1739,13 @@ class FeishuAdapter(BasePlatformAdapter):
             tool, _sep, preview = raw_title.partition(" - ")
             tool = tool.strip() or "tool"
             intent = str(task.get("intent") or "").strip() or self._status_step_intent(tool, preview)
+            label = str(task.get("label") or "").strip() or self._STATUS_STEP_ACTIONS.get(tool, "处理操作")
             result = str(task.get("result") or "").strip()
             detail = str(task.get("detail") or "").strip()
             entry = st["entries_by_id"].get(tid)
             if entry is None:
                 entry = {"id": tid, "tool": tool, "preview": preview, "intent": intent,
-                         "status": status, "result": result, "detail": detail}
+                         "label": label, "status": status, "result": result, "detail": detail}
                 st["entries_by_id"][tid] = entry
                 st["entries"].append(entry)
                 if len(st["entries"]) > 60:
@@ -1753,6 +1754,8 @@ class FeishuAdapter(BasePlatformAdapter):
             else:
                 if task.get("intent") or preview:
                     entry["intent"] = intent
+                if task.get("label"):
+                    entry["label"] = label
                 if preview:
                     entry["preview"] = preview
                 entry["tool"] = tool
@@ -1851,19 +1854,23 @@ class FeishuAdapter(BasePlatformAdapter):
                                else "error" if "error" in statuses else "complete")
         return groups
 
+    _STATUS_GROUP_TITLE_MAX = 32  # collapsed panel header: one short Chinese line
+
     @classmethod
     def _status_group_title(cls, group: Dict[str, Any]) -> str:
         icon = cls._status_icon(group["status"])
-        parts: List[str] = []
+        labels: List[str] = []
         for entry in group["entries"]:
-            intent = str(entry.get("intent") or "操作").strip()
-            parts.append(intent if len(intent) <= 40 else intent[:39] + "…")
-        text = "；".join(parts)
-        if len(parts) > 1:
-            text += f"（{len(parts)} 步）"
-        if len(text) > 96:
-            text = text[:95] + "…"
-        return f"{icon} {text}"
+            label = str(entry.get("label") or entry.get("intent") or "处理操作").strip().replace("\n", " ")
+            if len(label) > 14:
+                label = label[:13] + "…"
+            labels.append(label)
+        text = "、".join(labels)
+        suffix = f"（{len(labels)} 步）" if len(labels) > 1 else ""
+        room = cls._STATUS_GROUP_TITLE_MAX - len(suffix)
+        if len(text) > room:
+            text = text[: max(1, room - 1)].rstrip("、 ") + "…"
+        return f"{icon} {text}{suffix}"
 
     def _status_group_panel(self, group: Dict[str, Any]) -> Dict[str, Any]:
         children: List[Dict[str, Any]] = []
@@ -1907,9 +1914,9 @@ class FeishuAdapter(BasePlatformAdapter):
         active = [e for e in entries if e["status"] == "in_progress"]
         errored = [e for e in entries if e["status"] == "error"]
         if active:
-            head = active[-1]["intent"]
-            if len(head) > 36:
-                head = head[:35] + "…"
+            head = str(active[-1].get("label") or active[-1].get("intent") or "处理中").strip()
+            if len(head) > 20:
+                head = head[:19] + "…"
             summary, color = f"⏳ {head}", "blue"
         elif errored:
             summary, color = "⚠️ 步骤出错，继续处理…", "orange"
@@ -1918,14 +1925,14 @@ class FeishuAdapter(BasePlatformAdapter):
         else:
             summary, color = "⏳ 处理中…", "blue"
         summary = f"{summary} · 已用 {elapsed}s"
-        elements = self._status_step_panels(st, 6)
+        elements = self._status_step_panels(st, 12)
         if not elements:
             elements = [{"tag": "markdown", "content": "▋"}]
         return self._status_card_json(summary, color, elements)
 
     def _render_status_card_retire(self, st: Dict[str, Any], summary: str) -> Dict[str, Any]:
         elements: List[Dict[str, Any]] = [{"tag": "markdown", "content": f"**{summary}**"}]
-        panels = self._status_step_panels(st, 6)
+        panels = self._status_step_panels(st, 12)
         if panels:
             elements.append({"tag": "hr"})
             elements.extend(panels)
@@ -1940,7 +1947,7 @@ class FeishuAdapter(BasePlatformAdapter):
         else:
             summary, color = f"✅ 已完成 · 用时 {elapsed}s", "green"
         elements: List[Dict[str, Any]] = []
-        panels = self._status_step_panels(st, 5)
+        panels = self._status_step_panels(st, 10)
         if panels:
             elements.extend(panels)
             elements.append({"tag": "hr"})

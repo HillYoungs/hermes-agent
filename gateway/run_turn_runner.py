@@ -349,14 +349,14 @@ class TurnRunner:
             return text if len(text) <= limit else text[: limit - 3].rstrip() + "..."
 
         def visible_tasks(self) -> List[Dict[str, str]]:
-            return [self.tasks[task_id] for task_id in self.task_order[-24:]]
+            return [self.tasks[task_id] for task_id in self.task_order[-60:]]
 
         def fallback_text(self) -> str:
             labels = {"in_progress": "running", "complete": "complete", "error": "error"}
-            lines = [f"- {t['title']} - {labels.get(t['status'], t['status'])}" for t in self.visible_tasks()]
+            lines = [f"- {t['title']} - {labels.get(t['status'], t['status'])}" for t in self.visible_tasks()[-24:]]
             return "Hermes is working\n" + "\n".join(lines)
 
-        def _upsert(self, call_id: str, title: str, result: str = "", detail: str = "", intent: str = "") -> Dict[str, str]:
+        def _upsert(self, call_id: str, title: str, result: str = "", detail: str = "", intent: str = "", label: str = "") -> Dict[str, str]:
             if call_id not in self.tasks:
                 self.task_order.append(call_id)
             existing = self.tasks.get(call_id) or {}
@@ -365,6 +365,7 @@ class TurnRunner:
                 "result": self._compact(result, 120) if result else str(existing.get("result") or ""),
                 "detail": self._detail_clamp(detail, 1400) if detail else str(existing.get("detail") or ""),
                 "intent": self._compact(intent, 180) if intent else str(existing.get("intent") or ""),
+                "label": self._compact(label, 24) if label else str(existing.get("label") or ""),
             }
             return self.tasks[call_id]
 
@@ -380,11 +381,11 @@ class TurnRunner:
             if event_type == "tool.started":
                 preview = self._compact(raw.get("preview"), 64)
                 self._upsert(call_id, f"{tool_name} - {preview}" if preview else tool_name,
-                             intent=str(raw.get("intent") or ""))
+                             intent=str(raw.get("intent") or ""), label=str(raw.get("label") or ""))
                 return True
             # Completion-only events are rare but valid on some runtimes; keep their real ID instead
             # of guessing a same-name pending call.
-            task = self.tasks.get(call_id) or self._upsert(call_id, tool_name, intent=str(raw.get("intent") or ""))
+            task = self.tasks.get(call_id) or self._upsert(call_id, tool_name, intent=str(raw.get("intent") or ""), label=str(raw.get("label") or ""))
             task["status"] = "error" if raw.get("is_error") else "complete"
             result_text = str(raw.get("result") or "").strip()
             if result_text:
@@ -970,6 +971,109 @@ class TurnRunner:
             preview = ""
         return f"使用 {name}" + (f" 处理：{short(preview, 40)}" if preview else "")
 
+    @staticmethod
+    def _native_tool_label(tool_name: str, args: Any) -> str:
+        """Short Chinese action label for collapsed status-card rows (no paths/commands/code)."""
+        name = str(tool_name or "tool").strip() or "tool"
+        a = args if isinstance(args, dict) else {}
+
+        def txt(*keys: str) -> str:
+            for k in keys:
+                v = a.get(k)
+                if isinstance(v, str) and v.strip():
+                    return v.strip()
+            return ""
+
+        static = {
+            "session_search": "查询历史会话", "web_search": "搜索网络资料",
+            "anysearch": "搜索网络资料", "web_extract": "读取网页内容",
+            "read_file": "读取文件内容", "write_file": "写入文件",
+            "patch": "修改文件内容", "search_files": "查找文件内容",
+            "skill_view": "查看技能说明", "skill_manage": "更新技能配置",
+            "skills_list": "查看技能列表", "memory": "更新长期记忆",
+            "delegate_task": "委派子代理处理", "vision_analyze": "分析图片内容",
+            "browser_navigate": "打开网页", "browser_snapshot": "读取页面内容",
+            "browser_click": "点击页面元素", "browser_type": "填写网页表单",
+            "browser_console": "检查页面脚本", "clarify": "向你确认需求",
+            "text_to_speech": "生成语音消息", "todo_list": "更新任务清单",
+            "process_manage": "查看后台进程", "cronjob_manage": "管理定时任务",
+            "feishu_doc_read": "读取飞书文档",
+        }
+        if name in static:
+            return static[name]
+        if name.startswith("feishu_drive_"):
+            return "查看飞书文档评论"
+        if name.startswith("mcp__amap__"):
+            return "查询地图地点信息"
+        if name.startswith("mcp__siyuan_note__"):
+            return "访问知识库笔记"
+        if name.startswith("mcp__xiaohongshu__"):
+            return "读取小红书内容"
+        if name.startswith("mcp__ssh_mcp_server__"):
+            return "在远程服务器执行操作"
+        if name in ("execute_code", "terminal"):
+            if name == "execute_code":
+                low = txt("code").lower()
+                if "sqlite3" in low:
+                    return "用脚本查询本地数据"
+                if "hermes" in low:
+                    return "用脚本检查运行状态"
+                if "curl" in low or "urllib" in low or "requests." in low:
+                    return "用脚本请求接口"
+                if "json" in low:
+                    return "用脚本核对本地数据"
+                return "运行脚本处理数据"
+            cmd = txt("command", "cmd")
+            low = cmd.lower()
+            if "systemctl" in low:
+                if any(v in low for v in ("restart", "start", "stop", "enable", "disable")):
+                    return "调整系统服务" if "status" not in low else "检查系统服务状态"
+                return "检查系统服务状态"
+            if "journalctl" in low:
+                return "查看服务日志"
+            if "<<" in cmd:
+                body = cmd.split("\n", 1)[1] if "\n" in cmd else cmd
+                blow = body.lower()
+                if "sqlite3" in blow:
+                    return "用脚本查询本地数据"
+                if "hermes" in blow:
+                    return "用脚本检查运行状态"
+                if "journalctl" in blow or "systemctl" in blow:
+                    return "用脚本检查服务状态"
+                if "curl" in blow or "urllib" in blow or "requests." in blow:
+                    return "用脚本请求接口"
+                if "json" in blow:
+                    return "用脚本核对本地数据"
+                return "运行脚本处理数据"
+            if "sqlite3" in low:
+                return "查询本地数据库"
+            if "curl " in low or low.startswith("curl"):
+                return "请求接口检查服务"
+            if "pytest" in low or "npm test" in low or "pnpm test" in low or "go test" in low:
+                return "运行测试验证改动"
+            if re.search(r"\bgit\b", low):
+                if re.search(r"git\s+(commit|add)\b", low):
+                    return "提交本地改动"
+                if re.search(r"git\s+push\b", low):
+                    return "推送远端代码"
+                if re.search(r"git\s+(fetch|pull)\b", low):
+                    return "拉取远端更新"
+                if re.search(r"git\s+(checkout|switch|branch)\b", low):
+                    return "切换或查看分支"
+                return "检查代码仓库状态"
+            if re.search(r"\b(rg|grep|ag)\b", low):
+                return "搜索文本内容"
+            if re.search(r"^\s*(ls|find|tree|du|df)\b", low):
+                return "查看目录文件"
+            if re.search(r"^\s*(cat|head|tail|sed|wc|stat|file)\b", low):
+                return "查看文件内容"
+            if re.search(r"^\s*(cp|mv|rm|mkdir|chmod|chown|ln|tar|zip|unzip)\b", low):
+                return "整理文件"
+            if re.search(r"^\s*(python|node|bash|sh|zsh)\b", low):
+                return "运行脚本"
+            return "执行系统命令"
+        return "调用工具处理"
+
     def native_tool_start_callback(self, call_id, tool_name, args):
         """Queue an ID-correlated native progress start from the agent thread."""
         if not self._native_card_gate():
@@ -980,6 +1084,7 @@ class TurnRunner:
             "type": "tool.started", "tool_call_id": str(call_id or ""), "tool_name": name,
             "preview": build_tool_preview(name, args or {}, max_len=64) or "",
             "intent": self._native_tool_intent(name, args or {}),
+            "label": self._native_tool_label(name, args or {}),
         })
 
     @staticmethod

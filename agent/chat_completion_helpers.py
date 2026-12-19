@@ -2967,6 +2967,13 @@ class _StreamingCall(StreamingWaitMonitor):
 
     def _emit_text(self, text: str) -> None:
         self._fire_first_delta()
+        with contextlib.suppress(Exception):
+            if text:
+                if getattr(self.agent, "_last_api_first_text_at", None) is None:
+                    self.agent._last_api_first_text_at = time.time()
+                self.agent._last_api_visible_chars = int(
+                    getattr(self.agent, "_last_api_visible_chars", 0) or 0
+                ) + len(text)
         self.agent._fire_stream_delta(text)
         self.deltas_were_sent["yes"] = True
 
@@ -2978,6 +2985,11 @@ class _StreamingCall(StreamingWaitMonitor):
 
     def _emit_reasoning(self, text: str) -> None:
         self._fire_first_delta()
+        with contextlib.suppress(Exception):
+            if text:
+                self.agent._last_api_reasoning_chars = int(
+                    getattr(self.agent, "_last_api_reasoning_chars", 0) or 0
+                ) + len(text)
         self.agent._fire_reasoning_delta(text)
 
     def _emit_tool_started(self, name: str) -> None:
@@ -3000,6 +3012,8 @@ class _StreamingCall(StreamingWaitMonitor):
     def _count_chunk(self, diag, chunk) -> None:
         """Stamp liveness for a real chunk; diagnostics are best-effort."""
         self.last_chunk_time["t"] = time.time()
+        with contextlib.suppress(Exception):
+            self.agent._last_api_last_chunk_at = self.last_chunk_time["t"]
         self.agent._touch_activity("receiving stream response")
         with contextlib.suppress(Exception):
             diag["chunks"] = int(diag.get("chunks", 0)) + 1

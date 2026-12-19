@@ -181,6 +181,10 @@ class SessionResumeParams(SessionParams):
     omit_messages: bool = False
     eager_build: bool = False
     close_on_disconnect: bool = False
+    # Ares 5.x sends this newer gateway field; older backends reject it as an
+    # extra input and abort session.resume. Accept (and currently ignore) it so
+    # stock chat reattachment keeps working.
+    inline_images: bool = True
 
 
 class SessionResumeResult(LiveSessionSnapshot):

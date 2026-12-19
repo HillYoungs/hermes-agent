@@ -2072,6 +2072,75 @@ def _restart_slash_worker(sid: str, session: dict):
     _attach_worker(sid, session, new_worker)
 
 
+def _generation_speed_payload(agent) -> dict | None:
+    """Measured answer-decode samples in the generation-speed wire protocol.
+
+    ``duration_s`` is answer decode time only (first visible delta → last chunk), so
+    thinking/TTFT/prompt processing never dilute the rate. ``revision`` follows the
+    session's API-call counter so clients keep the newest completed sample.
+    """
+    history = list(getattr(agent, "_api_generation_history", []) or [])
+    if not history:
+        return None
+    rows: dict[tuple[str, str], dict] = {}
+    latest: dict | None = None
+    for entry in history:
+        if not isinstance(entry, dict):
+            continue
+        provider = str(entry.get("provider") or "unknown").strip() or "unknown"
+        model = str(entry.get("model") or "unknown").strip() or "unknown"
+        try:
+            output_tokens = int(entry.get("output_tokens") or 0)
+            duration = float(entry.get("duration_s") or 0)
+        except (TypeError, ValueError):
+            continue
+        if output_tokens <= 0 or not (duration > 0) or duration != duration:
+            continue
+        row = rows.setdefault((provider, model), {
+            "provider": provider, "model": model,
+            "output_tokens": 0, "duration_s": 0.0, "calls": 0,
+            "_ttft_sum": 0.0, "_ttft_n": 0, "_think_sum": 0.0, "_think_n": 0,
+        })
+        row["output_tokens"] += output_tokens
+        row["duration_s"] += duration
+        row["calls"] += 1
+        sample = {
+            "provider": provider, "model": model,
+            "output_tokens": output_tokens, "duration_s": round(duration, 3),
+            "calls": 1,
+        }
+        for src, dst, bucket, count in (
+            ("ttft_s", "ttft_s", "_ttft_sum", "_ttft_n"),
+            ("thinking_s", "thinking_s", "_think_sum", "_think_n"),
+        ):
+            value = entry.get(src)
+            if isinstance(value, (int, float)) and value == value and 0 <= value < 1e6:
+                sample[dst] = round(float(value), 3)
+                row[bucket] += float(value)
+                row[count] += 1
+        latest = sample
+    if not rows or latest is None:
+        return None
+    models = []
+    for row in rows.values():
+        clean = {k: row[k] for k in ("provider", "model", "output_tokens", "duration_s", "calls")}
+        clean["duration_s"] = round(float(clean["duration_s"]), 3)
+        if row["_ttft_n"]:
+            clean["ttft_s"] = round(row["_ttft_sum"] / row["_ttft_n"], 3)
+        if row["_think_n"]:
+            clean["thinking_s"] = round(row["_think_sum"] / row["_think_n"], 3)
+        models.append(clean)
+    revision = int(getattr(agent, "session_api_calls", 0) or 0)
+    return {
+        "version": 1,
+        "measurement": "completed_api_response",
+        "coverage": "measured_calls_only",
+        "revision": revision,
+        "models": models,
+        "latest": latest,
+    }
+
+
 def _get_usage(agent) -> dict:
     g = lambda k, fb=None: getattr(agent, k, 0) or (getattr(agent, fb, 0) if fb else 0)
     usage = {
@@ -2107,6 +2176,13 @@ def _get_usage(agent) -> dict:
             for _key, _val in (("avg_latency_s", _total_lat / _n), ("avg_tps", _avg_vel)):
                 if _val is not None and _val == _val and 0 < _val < 1e6:  # guard NaN/negative/absurd provider timings
                     usage[_key] = round(float(_val), 1)
+    with contextlib.suppress(Exception):
+        _gen = _generation_speed_payload(agent)
+        if _gen is not None:
+            usage["generation_speed"] = _gen
+            _ttft = _gen.get("latest", {}).get("ttft_s")
+            if isinstance(_ttft, (int, float)):
+                usage["avg_ttft_s"] = round(float(_ttft), 1)
     # Live count of background/async subagents (CLI status bar ⛓ parity, same async_delegation registry).
     with contextlib.suppress(Exception):
         from tools.async_delegation import active_count as _async_active_count

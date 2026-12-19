@@ -11,9 +11,11 @@ model/provider. Logger name stays ``agent.conversation_loop`` for caplog parity.
 from __future__ import annotations
 
 import logging
+import math
+import time
 from contextlib import suppress
 from dataclasses import dataclass
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 from agent.image_token_cost import calibrate_from_usage
 from agent.usage_anchor import capture_usage_anchor, set_usage_anchor
@@ -70,9 +72,92 @@ def _fold_moa_usage(agent, canonical_usage):
     return _moa_client, canonical_usage, _moa_ref_cost
 
 
+def _record_generation_sample(
+    agent: Any, canonical_usage: Any, *, api_start_time: Optional[float],
+    api_duration: float,
+) -> None:
+    """Record one measured answer-decode sample for the generation-speed readout.
+
+    ``duration_s`` deliberately starts at the first *visible* answer delta (not the
+    request start) and ends at the last stream chunk, so waiting for the first token,
+    hidden reasoning, and provider prompt processing are excluded from the rate.
+    ``ttft_s`` and ``thinking_s`` are carried alongside for display.
+    """
+    try:
+        now = time.time()
+        start = float(api_start_time) if isinstance(api_start_time, (int, float)) else None
+        end = (start + max(0.0, float(api_duration))) if start is not None else now
+        first_chunk = getattr(agent, "_last_api_first_chunk_at", None)
+        first_text = getattr(agent, "_last_api_first_text_at", None)
+        last_chunk = getattr(agent, "_last_api_last_chunk_at", None)
+        first_chunk = float(first_chunk) if isinstance(first_chunk, (int, float)) else None
+        first_text = float(first_text) if isinstance(first_text, (int, float)) else None
+        last_chunk = float(last_chunk) if isinstance(last_chunk, (int, float)) else None
+        if first_text is None:
+            return
+        if last_chunk is None or last_chunk < first_text:
+            last_chunk = max(first_text, end)
+        decode_s = max(0.0, last_chunk - first_text)
+        if decode_s <= 0:
+            return
+        out_tokens = max(0, int(getattr(canonical_usage, "output_tokens", 0) or 0))
+        reasoning_tokens = max(0, int(getattr(canonical_usage, "reasoning_tokens", 0) or 0))
+        visible_chars = max(0, int(getattr(agent, "_last_api_visible_chars", 0) or 0))
+        reasoning_chars = max(0, int(getattr(agent, "_last_api_reasoning_chars", 0) or 0))
+        if visible_chars <= 0 or out_tokens <= 0:
+            return
+        if reasoning_tokens > 0:
+            visible_tokens = max(0, out_tokens - reasoning_tokens) if reasoning_tokens < out_tokens else 0
+        elif reasoning_chars > 0:
+            # Provider exposes reasoning text but not a separate reasoning token count:
+            # split the reported output tokens by streamed character share.
+            total_chars = visible_chars + reasoning_chars
+            visible_tokens = int(round(out_tokens * visible_chars / total_chars)) if total_chars > 0 else 0
+        else:
+            visible_tokens = out_tokens
+        if visible_tokens <= 0:
+            return
+        rate = visible_tokens / decode_s
+        if not math.isfinite(rate) or rate <= 0 or rate >= 1e6:
+            return
+        ttft_s: Optional[float] = None
+        if start is not None:
+            visible_start = first_text if first_text >= start else None
+            if visible_start is not None:
+                ttft_s = max(0.0, visible_start - start)
+        thinking_s: Optional[float] = None
+        if first_chunk is not None and first_chunk <= first_text:
+            thinking_s = max(0.0, first_text - first_chunk)
+        sample = {
+            "provider": getattr(agent, "provider", "") or "unknown",
+            "model": getattr(agent, "model", "") or "unknown",
+            "output_tokens": int(visible_tokens),
+            "duration_s": max(0.001, round(float(decode_s), 3)),
+            "calls": 1,
+        }
+        if ttft_s is not None:
+            sample["ttft_s"] = round(float(ttft_s), 3)
+        if thinking_s is not None and thinking_s > 0:
+            sample["thinking_s"] = round(float(thinking_s), 3)
+        hist = getattr(agent, "_api_generation_history", None)
+        if hist is None:
+            from collections import deque
+            hist = deque(maxlen=10)
+            agent._api_generation_history = hist
+        hist.append(sample)
+        logger.debug(
+            "GEN_SPEED model=%s out=%d decode=%.3fs rate=%.1f tok/s ttft=%s thinking=%s",
+            sample["model"], sample["output_tokens"], decode_s, rate,
+            sample.get("ttft_s"), sample.get("thinking_s"),
+        )
+    except Exception:
+        logger.debug("generation-speed sample failed", exc_info=True)
+
+
 def record_response_usage(
     agent: Any, response: Any, *, messages: List[Dict[str, Any]], api_call_count: int,
     api_duration: float, compression_attempts: int, max_compression_attempts: int,
+    api_start_time: Optional[float] = None,
 ) -> ResponseUsageOutcome:
     """Fold ``response.usage`` into compressor, anchors, session counters, state.db
     and the API-call log line (see module docstring). No-usage responses only
@@ -186,6 +271,9 @@ def record_response_usage(
         ohist = getattr(agent, "_api_output_history", None)
         if ohist is not None:
             ohist.append(int(canonical_usage.output_tokens or 0))
+    _record_generation_sample(
+        agent, canonical_usage, api_start_time=api_start_time, api_duration=api_duration,
+    )
 
     _cache_pct = ""
     if canonical_usage.cache_read_tokens and prompt_tokens:

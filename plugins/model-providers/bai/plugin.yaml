@@ -1,0 +1,5 @@
+name: bai-provider
+kind: model-provider
+version: 1.0.0
+description: BAI (b.ai) — OpenAI-compatible multi-model gateway
+author: Hermes Agent

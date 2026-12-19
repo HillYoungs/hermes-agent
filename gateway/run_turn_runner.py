@@ -342,6 +342,12 @@ class TurnRunner:
             text = re.sub(r"\s+", " ", str(value or "")).strip()
             return text if len(text) <= limit else text[: limit - 3].rstrip() + "..."
 
+        @staticmethod
+        def _detail_clamp(value: Any, limit: int = 1400) -> str:
+            text = str(value or "").replace("\r\n", "\n").replace("\r", "\n").strip()
+            text = re.sub(r"\n{3,}", "\n\n", text)
+            return text if len(text) <= limit else text[: limit - 3].rstrip() + "..."
+
         def visible_tasks(self) -> List[Dict[str, str]]:
             return [self.tasks[task_id] for task_id in self.task_order[-8:]]
 
@@ -350,13 +356,14 @@ class TurnRunner:
             lines = [f"- {t['title']} - {labels.get(t['status'], t['status'])}" for t in self.visible_tasks()]
             return "Hermes is working\n" + "\n".join(lines)
 
-        def _upsert(self, call_id: str, title: str, result: str = "") -> Dict[str, str]:
+        def _upsert(self, call_id: str, title: str, result: str = "", detail: str = "") -> Dict[str, str]:
             if call_id not in self.tasks:
                 self.task_order.append(call_id)
             existing = self.tasks.get(call_id) or {}
             self.tasks[call_id] = {
                 "id": call_id, "title": self._compact(title), "status": "in_progress",
                 "result": self._compact(result, 120) if result else str(existing.get("result") or ""),
+                "detail": self._detail_clamp(detail, 1400) if detail else str(existing.get("detail") or ""),
             }
             return self.tasks[call_id]
 
@@ -380,6 +387,9 @@ class TurnRunner:
             result_text = str(raw.get("result") or "").strip()
             if result_text:
                 task["result"] = self._compact(result_text, 120)
+            detail_text = str(raw.get("detail") or "").strip()
+            if detail_text:
+                task["detail"] = self._detail_clamp(detail_text, 1400)
             return True
 
     async def _task_card_send_or_edit_fallback(self, st) -> None:
@@ -842,6 +852,26 @@ class TurnRunner:
             return "已完成"
         return text if len(text) <= 60 else text[:57].rstrip() + "..."
 
+    @staticmethod
+    def _native_tool_result_detail(tool_name: str, result: Any) -> str:
+        """Expandable detail body for a status-card step (bounded, never unbounded output)."""
+        data = result
+        if isinstance(data, dict):
+            for key in ("output", "content", "text", "result", "message"):
+                value = data.get(key)
+                if isinstance(value, str) and value.strip():
+                    data = value
+                    break
+            else:
+                try:
+                    data = json.dumps(data, ensure_ascii=False)
+                except Exception:
+                    data = str(data)
+        text = str(data or "").strip()
+        if len(text) > 1200:
+            text = text[:900].rstrip() + "\n\n...（中间省略）...\n\n" + text[-250:].lstrip()
+        return text
+
     def native_tool_complete_callback(self, call_id, tool_name, args, result):
         """Queue the matching native completion using the real tool-call ID."""
         if not self._native_card_gate():
@@ -852,6 +882,7 @@ class TurnRunner:
         self._ctx.progress_queue.put({
             "type": "tool.completed", "tool_call_id": str(call_id or ""), "tool_name": name,
             "is_error": bool(is_error), "result": self._native_tool_result_summary(name, result),
+            "detail": self._native_tool_result_detail(name, result),
         })
 
     def combined_tool_start_callback(self, call_id, tool_name, args):

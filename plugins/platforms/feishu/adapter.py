@@ -1738,9 +1738,10 @@ class FeishuAdapter(BasePlatformAdapter):
             tool, _sep, preview = raw_title.partition(" - ")
             intent = self._status_step_intent(tool, preview)
             result = str(task.get("result") or "").strip()
+            detail = str(task.get("detail") or "").strip()
             entry = st["entries_by_id"].get(tid)
             if entry is None:
-                entry = {"id": tid, "intent": intent, "status": status, "result": result}
+                entry = {"id": tid, "intent": intent, "status": status, "result": result, "detail": detail}
                 st["entries_by_id"][tid] = entry
                 st["entries"].append(entry)
                 if len(st["entries"]) > 60:
@@ -1751,6 +1752,8 @@ class FeishuAdapter(BasePlatformAdapter):
                     entry["intent"] = intent
                 if result:
                     entry["result"] = result
+                if detail:
+                    entry["detail"] = detail
                 entry["status"] = status
 
     @staticmethod
@@ -1759,25 +1762,51 @@ class FeishuAdapter(BasePlatformAdapter):
 
     @staticmethod
     def _status_card_json(summary: str, color: str, elements: List[Dict[str, Any]]) -> Dict[str, Any]:
+        # Card JSON 2.0 (body.elements) so collapsible_panel rows work; opencode-bridge uses the
+        # same schema + im.v1.message.patch in production.
         return {
+            "schema": "2.0",
             "config": {"wide_screen_mode": True, "update_multi": True},
             "header": {"title": {"tag": "plain_text", "content": summary[:120]}, "template": color},
-            "elements": elements,
+            "body": {"elements": elements},
         }
 
-    def _status_chain_body(self, st: Dict[str, Any], *, limit: int = 10, with_result: bool = True) -> str:
+    @staticmethod
+    def _status_code_block(text: str) -> str:
+        return "```\n" + str(text or "").replace("```", "` ` `") + "\n```"
+
+    def _status_step_panel(self, entry: Dict[str, Any]) -> Dict[str, Any]:
+        status = entry["status"]
+        intent = entry["intent"]
+        head = f"{self._status_icon(status)} {intent}"
+        if len(head) > 48:
+            head = head[:47] + "…"
+        status_cn = {"in_progress": "进行中", "complete": "已完成", "error": "失败"}.get(status, status)
+        children: List[Dict[str, Any]] = [
+            {"tag": "markdown", "content": f"**状态**：{status_cn}" + (f" · {entry['result']}" if entry.get("result") else "")},
+            {"tag": "markdown", "content": f"**操作**：{intent}"},
+        ]
+        detail = (entry.get("detail") or "").strip()
+        if detail:
+            children.append({"tag": "markdown", "content": self._status_code_block(detail)})
+        elif status == "in_progress":
+            children.append({"tag": "markdown", "content": "等待输出…"})
+        return {
+            "tag": "collapsible_panel",
+            "expanded": False,
+            "header": {"title": {"tag": "plain_text", "content": head}},
+            "elements": children,
+        }
+
+    def _status_step_panels(self, st: Dict[str, Any], limit: int) -> List[Dict[str, Any]]:
         entries = st["entries"]
         hidden = max(0, len(entries) - limit)
-        lines: List[str] = []
+        elements: List[Dict[str, Any]] = []
         if hidden:
-            lines.append(f"…前面还有 {hidden} 步")
+            elements.append({"tag": "markdown", "content": f"…前面还有 {hidden} 步"})
         for entry in entries[hidden:]:
-            status = entry["status"]
-            line = f"▸ {entry['intent']} {self._status_icon(status)}"
-            if with_result and status != "in_progress" and entry.get("result"):
-                line += f" · {entry['result']}"
-            lines.append(line)
-        return "\n".join(lines)
+            elements.append(self._status_step_panel(entry))
+        return elements
 
     def _render_status_card_progress(self, st: Dict[str, Any]) -> Dict[str, Any]:
         entries = st["entries"]
@@ -1796,16 +1825,18 @@ class FeishuAdapter(BasePlatformAdapter):
         else:
             summary, color = "⏳ 处理中…", "blue"
         summary = f"{summary} · 已用 {elapsed}s"
-        body = "**操作链**"
-        chain = self._status_chain_body(st)
-        if chain:
-            body = f"{body}\n{chain}"
-        return self._status_card_json(summary, color, [{"tag": "markdown", "content": body}])
+        elements = self._status_step_panels(st, 10)
+        if not elements:
+            elements = [{"tag": "markdown", "content": "▋"}]
+        return self._status_card_json(summary, color, elements)
 
     def _render_status_card_retire(self, st: Dict[str, Any], summary: str) -> Dict[str, Any]:
-        chain = self._status_chain_body(st)
-        body = f"{summary}\n\n" + (chain or "（无操作记录）")
-        return self._status_card_json(summary, "grey", [{"tag": "markdown", "content": body}])
+        elements: List[Dict[str, Any]] = [{"tag": "markdown", "content": f"**{summary}**"}]
+        panels = self._status_step_panels(st, 10)
+        if panels:
+            elements.append({"tag": "hr"})
+            elements.extend(panels)
+        return self._status_card_json(summary, "grey", elements)
 
     def _render_status_card_final(self, st: Dict[str, Any], text: str) -> Dict[str, Any]:
         entries = st["entries"]
@@ -1815,22 +1846,12 @@ class FeishuAdapter(BasePlatformAdapter):
             summary, color = f"⚠️ 已完成（有步骤出错） · 用时 {elapsed}s", "orange"
         else:
             summary, color = f"✅ 已完成 · 用时 {elapsed}s", "green"
-        elements: List[Dict[str, Any]] = [
-            {"tag": "markdown", "content": text or "（无文字回复）"},
-        ]
-        if entries:
-            parts = []
-            for entry in entries:
-                icon = "❌" if entry["status"] == "error" else "✅"
-                parts.append(f"{entry['intent']} {icon}")
-            chain = " → ".join(parts)
-            if len(chain) > self._STATUS_CARD_CHAIN_LIMIT:
-                chain = chain[: self._STATUS_CARD_CHAIN_LIMIT - 1] + "…"
+        elements: List[Dict[str, Any]] = []
+        panels = self._status_step_panels(st, 8)
+        if panels:
+            elements.extend(panels)
             elements.append({"tag": "hr"})
-            elements.append({
-                "tag": "note",
-                "elements": [{"tag": "plain_text", "content": "操作链：" + chain}],
-            })
+        elements.append({"tag": "markdown", "content": text or "（无文字回复）"})
         return self._status_card_json(summary, color, elements)
 
     async def _status_card_patch(self, message_id: str, card: Dict[str, Any]) -> bool:

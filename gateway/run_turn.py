@@ -3038,14 +3038,17 @@ class GatewayTurnMixin:
         # gets no cards either. Every other explicit mode keeps the card lane.
         _native_slack_task_cards = False
         if (
-            source.platform == Platform.SLACK
+            source.platform in (Platform.SLACK, Platform.FEISHU)
             and hasattr(adapter, "native_task_cards_enabled")
-            and not (_tool_progress_explicit and progress_mode == "off")
+            and (
+                source.platform == Platform.FEISHU
+                or not (_tool_progress_explicit and progress_mode == "off")
+            )
         ):
             try:
                 _native_slack_task_cards = bool(adapter.native_task_cards_enabled())
             except Exception:
-                logger.debug("Slack native task-card config check failed", exc_info=True)
+                logger.debug("Native task-card config check failed", exc_info=True)
         return self._RunAgentDisplay(
             user_config=user_config, platform_key=platform_key, enabled_toolsets=enabled_toolsets,
             disabled_toolsets=disabled_toolsets, resolve_display_setting=resolve_display_setting,

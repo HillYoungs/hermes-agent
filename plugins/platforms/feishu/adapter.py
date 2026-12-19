@@ -1340,6 +1340,10 @@ class FeishuAdapter(BasePlatformAdapter):
         self._approval_counter = itertools.count(1)
         self._update_prompt_state: Dict[int, Dict[str, str]] = {}
         self._update_prompt_counter = itertools.count(1)
+        # Native status card (tool-progress task card lane, one card per turn/thread).
+        # key = "<chat_id>|<thread_id>" -> state dict; see the status-card section below.
+        self._status_cards: Dict[str, Dict[str, Any]] = {}
+        self._status_card_tasks: set = set()
         # Reaction deletion needs the opaque reaction_id from create, cached per message_id.
         self._pending_processing_reactions: "OrderedDict[str, str]" = OrderedDict()
         self._load_seen_message_ids()
@@ -1646,11 +1650,372 @@ class FeishuAdapter(BasePlatformAdapter):
             self._webhook_runner = None
             self._webhook_site = None
 
+    # --- Native status card (tool-progress task-card lane) -----------------------------
+    # One Feishu interactive card per turn (posted in the turn's thread): the header is the
+    # current status summary, the body is an append-only operation chain of stage labels
+    # (never raw commands). Every task event patches the SAME card message (throttled: a
+    # single message accepts 5 updates/s). At turn end stop_native_task_card_progress marks
+    # the card stopped and the turn's final send() rewrites that card with the final reply
+    # instead of posting a second message.
+
+    _STATUS_CARD_MIN_INTERVAL = 0.4  # seconds between same-card PATCHes (< 5 QPS/message)
+    _STATUS_CARD_FINAL_TEXT_LIMIT = 3400  # final-reply chars rendered inside one card
+    _STATUS_CARD_CHAIN_LIMIT = 900  # note-line cap for the rendered operation chain
+    _STATUS_CARD_STAGE_LABELS = {
+        "terminal": "执行命令", "execute_code": "运行代码",
+        "read_file": "读文件", "search_files": "查文件",
+        "write_file": "写文件", "patch": "修改文件",
+        "web_search": "查资料", "web_extract": "查资料", "anysearch": "查资料",
+        "browser_navigate": "浏览网页", "browser_snapshot": "浏览网页",
+        "browser_click": "浏览网页", "browser_type": "浏览网页",
+        "browser_console": "浏览网页",
+        "vision_analyze": "看图", "delegate_task": "子代理处理",
+        "memory": "更新记忆", "skill_manage": "维护技能", "skill_view": "查技能",
+        "clarify": "向你确认", "cronjob_manage": "定时任务",
+        "text_to_speech": "生成语音", "feishu_doc_read": "读文档",
+    }
+
+    def native_task_cards_enabled(self) -> bool:
+        """TurnRunner opt-in probe: Feishu renders the task-card lane as one status card.
+
+        On by default; ``extra.status_card: false`` (or ``native_task_cards: false``) opts out.
+        """
+        extra = self.config.extra if isinstance(self.config.extra, dict) else {}
+        value = extra.get("status_card", extra.get("native_task_cards"))
+        if value is None:
+            return True
+        if isinstance(value, str):
+            return value.strip().lower() in {"1", "true", "yes", "on"}
+        return bool(value)
+
+    def native_task_card_destination_supported(
+        self, chat_id: str, *, reply_to: Optional[str] = None, metadata: Optional[Dict[str, Any]] = None,
+    ) -> bool:
+        return bool(self._client)
+
+    @staticmethod
+    def _status_card_key(chat_id: str, metadata: Optional[Dict[str, Any]] = None) -> str:
+        md = metadata or {}
+        return f"{chat_id}|{md.get('thread_id') or md.get('thread_ts') or ''}"
+
+    def _status_card_state(self, key: str) -> Dict[str, Any]:
+        cards = self.__dict__.setdefault("_status_cards", {})
+        st = cards.get(key)
+        if st is None:
+            st = {
+                "message_id": None, "entries": [], "entries_by_id": {},
+                "started": time.monotonic(), "last_patch": 0.0, "last_render": "",
+                "stopped": False, "consumed": False, "lock": asyncio.Lock(),
+            }
+            cards[key] = st
+        return st
+
+    @classmethod
+    def _status_stage_label(cls, title: Any) -> str:
+        tool = str(title or "").strip().split(" - ", 1)[0].strip() or "工具"
+        return cls._STATUS_CARD_STAGE_LABELS.get(tool, tool)
+
+    def _status_card_merge(self, st: Dict[str, Any], tasks: Any) -> None:
+        for task in tasks or []:
+            if not isinstance(task, dict):
+                continue
+            tid = str(task.get("id") or task.get("task_id") or "")
+            if not tid:
+                continue
+            status = str(task.get("status") or "in_progress")
+            if status not in {"in_progress", "complete", "error"}:
+                status = "in_progress"
+            label = self._status_stage_label(task.get("title"))
+            entry = st["entries_by_id"].get(tid)
+            if entry is None:
+                entry = {"id": tid, "label": label, "status": status}
+                st["entries_by_id"][tid] = entry
+                st["entries"].append(entry)
+                if len(st["entries"]) > 60:
+                    dropped = st["entries"].pop(0)
+                    st["entries_by_id"].pop(dropped["id"], None)
+            else:
+                if label:
+                    entry["label"] = label
+                entry["status"] = status
+
+    @staticmethod
+    def _status_segments(entries: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        """Coalesce consecutive same-stage entries into one segment (append-only chain)."""
+        segs: List[Dict[str, Any]] = []
+        for entry in entries:
+            label = entry["label"]
+            if segs and segs[-1]["label"] == label:
+                segs[-1]["statuses"].append(entry["status"])
+            else:
+                segs.append({"label": label, "statuses": [entry["status"]]})
+        return segs
+
+    @staticmethod
+    def _seg_status(statuses: List[str]) -> str:
+        if "in_progress" in statuses:
+            return "in_progress"
+        if "error" in statuses:
+            return "error"
+        return "complete"
+
+    @staticmethod
+    def _seg_icon(status: str) -> str:
+        return {"in_progress": "⏳", "complete": "✅", "error": "❌"}.get(status, "⏳")
+
+    @staticmethod
+    def _status_card_json(summary: str, color: str, elements: List[Dict[str, Any]]) -> Dict[str, Any]:
+        return {
+            "config": {"wide_screen_mode": True, "update_multi": True},
+            "header": {"title": {"tag": "plain_text", "content": summary[:120]}, "template": color},
+            "elements": elements,
+        }
+
+    def _status_chain_body(self, st: Dict[str, Any]) -> str:
+        segs = self._status_segments(st["entries"])
+        lines = []
+        for seg in segs:
+            status = self._seg_status(seg["statuses"])
+            count = len(seg["statuses"])
+            suffix = f" ×{count}" if count > 1 else ""
+            lines.append(f"▸ {seg['label']}{suffix} {self._seg_icon(status)}")
+        return "\n".join(lines)
+
+    def _render_status_card_progress(self, st: Dict[str, Any]) -> Dict[str, Any]:
+        segs = self._status_segments(st["entries"])
+        elapsed = max(0, int(time.monotonic() - st["started"]))
+        in_progress = [s for s in segs if self._seg_status(s["statuses"]) == "in_progress"]
+        errored = [s for s in segs if self._seg_status(s["statuses"]) == "error"]
+        if in_progress:
+            summary, color = f"⏳ 正在{in_progress[-1]['label']}…", "blue"
+        elif errored:
+            summary, color = "⚠️ 步骤出错，继续处理…", "orange"
+        elif segs:
+            summary, color = "✅ 操作完成，正在整理回复…", "turquoise"
+        else:
+            summary, color = "⏳ 处理中…", "blue"
+        summary = f"{summary} · 已用 {elapsed}s"
+        body = "**操作链**"
+        chain = self._status_chain_body(st)
+        if chain:
+            body = f"{body}\n{chain}"
+        return self._status_card_json(summary, color, [{"tag": "markdown", "content": body}])
+
+    def _render_status_card_retire(self, st: Dict[str, Any], summary: str) -> Dict[str, Any]:
+        chain = self._status_chain_body(st)
+        body = f"{summary}\n\n" + (chain or "（无操作记录）")
+        return self._status_card_json(summary, "grey", [{"tag": "markdown", "content": body}])
+
+    def _render_status_card_final(self, st: Dict[str, Any], text: str) -> Dict[str, Any]:
+        segs = self._status_segments(st["entries"])
+        elapsed = max(0, int(time.monotonic() - st["started"]))
+        has_error = any(self._seg_status(s["statuses"]) == "error" for s in segs)
+        if has_error:
+            summary, color = f"⚠️ 已完成（有步骤出错） · 用时 {elapsed}s", "orange"
+        else:
+            summary, color = f"✅ 已完成 · 用时 {elapsed}s", "green"
+        elements: List[Dict[str, Any]] = [
+            {"tag": "markdown", "content": text or "（无文字回复）"},
+        ]
+        if segs:
+            parts = []
+            for seg in segs:
+                status = self._seg_status(seg["statuses"])
+                if status == "in_progress":
+                    status = "complete"  # a final reply exists: the step is over
+                count = len(seg["statuses"])
+                parts.append(f"{seg['label']}{self._seg_icon(status)}" + (f"×{count}" if count > 1 else ""))
+            chain = " → ".join(parts)
+            if len(chain) > self._STATUS_CARD_CHAIN_LIMIT:
+                chain = chain[: self._STATUS_CARD_CHAIN_LIMIT - 1] + "…"
+            elements.append({"tag": "hr"})
+            elements.append({
+                "tag": "note",
+                "elements": [{"tag": "plain_text", "content": "操作链：" + chain}],
+            })
+        return self._status_card_json(summary, color, elements)
+
+    async def _status_card_patch(self, message_id: str, card: Dict[str, Any]) -> bool:
+        if not self._client or not message_id:
+            return False
+        payload = json.dumps(card, ensure_ascii=False)
+        for attempt in range(2):
+            try:
+                body = self._build_update_message_body(msg_type="interactive", content=payload)
+                request = self._build_update_message_request(message_id=message_id, request_body=body)
+                response = await self._run_blocking(self._client.im.v1.message.update, request)
+                if self._response_succeeded(response):
+                    return True
+                code = getattr(response, "code", None)
+                if code == 230020 and attempt == 0:  # per-message frequency limit
+                    await asyncio.sleep(self._STATUS_CARD_MIN_INTERVAL)
+                    continue
+                logger.debug(
+                    "[Feishu] status card update rejected: code=%s msg=%s",
+                    code, getattr(response, "msg", None),
+                )
+                return False
+            except Exception as exc:
+                logger.debug("[Feishu] status card update error: %s", exc)
+                if attempt == 0:
+                    await asyncio.sleep(self._STATUS_CARD_MIN_INTERVAL)
+                    continue
+        return False
+
+    async def send_native_task_card_progress(
+        self, chat_id: str, tasks: List[Dict[str, str]], *, title: str = "Hermes is working",
+        reply_to: Optional[str] = None, metadata: Optional[Dict[str, Any]] = None,
+        fallback_text: Optional[str] = None,
+    ) -> SendResult:
+        """Create or patch the turn's status card with the appended operation chain."""
+        if not self._client:
+            return SendResult(success=False, error="Not connected")
+        if not tasks:
+            return SendResult(success=False, error="No tasks")
+        key = self._status_card_key(chat_id, metadata)
+        cards = self.__dict__.setdefault("_status_cards", {})
+        st = cards.get(key)
+        if st is not None and (st["stopped"] or st["consumed"]):
+            # The previous turn's card never received a final reply (silence / interrupt):
+            # retire it in place so the new turn gets a fresh card message.
+            async with st["lock"]:
+                if st.get("message_id") and not st["consumed"]:
+                    st["consumed"] = True
+                    await self._status_card_patch(
+                        st["message_id"], self._render_status_card_retire(st, "⏹ 上一轮已结束"),
+                    )
+                if cards.get(key) is st:
+                    cards.pop(key, None)
+            st = None
+        if st is None:
+            st = self._status_card_state(key)
+        async with st["lock"]:
+            if st["stopped"] or st["consumed"]:
+                return SendResult(success=True, message_id=st.get("message_id"))
+            self._status_card_merge(st, tasks)
+            card = self._render_status_card_progress(st)
+            payload = json.dumps(card, ensure_ascii=False)
+            if payload == st["last_render"]:
+                return SendResult(success=True, message_id=st["message_id"])
+            if not st["message_id"]:
+                response = await self._feishu_send_with_retry(
+                    chat_id=st.get("chat_id", chat_id), msg_type="interactive", payload=payload,
+                    reply_to=reply_to, metadata=metadata,
+                )
+                result = self._finalize_send_result(response, "status card send failed")
+                if not result.success:
+                    return result
+                st["message_id"] = result.message_id
+                st["last_patch"] = time.monotonic()
+                st["last_render"] = payload
+                return SendResult(success=True, message_id=st["message_id"])
+            wait = self._STATUS_CARD_MIN_INTERVAL - (time.monotonic() - st["last_patch"])
+            if wait > 0:
+                await asyncio.sleep(wait)
+            ok = await self._status_card_patch(st["message_id"], card)
+            if not ok:
+                return SendResult(success=False, error="status card update failed")
+            st["last_patch"] = time.monotonic()
+            st["last_render"] = payload
+            return SendResult(success=True, message_id=st["message_id"])
+
+    async def stop_native_task_card_progress(
+        self, chat_id: str, *, reply_to: Optional[str] = None,
+        metadata: Optional[Dict[str, Any]] = None,
+    ) -> SendResult:
+        """Mark the turn's card stopped; the final send() rewrites it with the reply."""
+        key = self._status_card_key(chat_id, metadata)
+        st = self.__dict__.get("_status_cards", {}).get(key)
+        if st is None:
+            return SendResult(success=True)
+        st["stopped"] = True
+        if st.get("message_id") and not st["consumed"]:
+            task = asyncio.create_task(self._status_card_retire_later(key))
+            tasks = self.__dict__.setdefault("_status_card_tasks", set())
+            tasks.add(task)
+            task.add_done_callback(tasks.discard)
+        return SendResult(success=True)
+
+    async def _status_card_retire_later(self, key: str, delay: float = 25.0) -> None:
+        """Retire a stopped card whose turn produced no final reply (silence/interrupt)."""
+        try:
+            await asyncio.sleep(delay)
+            cards = self.__dict__.get("_status_cards", {})
+            st = cards.get(key)
+            if st is None or st["consumed"] or not st.get("message_id"):
+                return
+            async with st["lock"]:
+                if st["consumed"]:
+                    return
+                st["consumed"] = True
+                await self._status_card_patch(
+                    st["message_id"], self._render_status_card_retire(st, "⏹ 本轮已结束"),
+                )
+                if cards.get(key) is st:
+                    cards.pop(key, None)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.debug("[Feishu] status card delayed retire failed", exc_info=True)
+
+    @classmethod
+    def _split_status_card_text(cls, text: str) -> tuple[str, str]:
+        text = text or ""
+        if len(text) <= cls._STATUS_CARD_FINAL_TEXT_LIMIT:
+            return text, ""
+        cut = text.rfind("\n", 0, cls._STATUS_CARD_FINAL_TEXT_LIMIT)
+        if cut < cls._STATUS_CARD_FINAL_TEXT_LIMIT // 2:
+            cut = cls._STATUS_CARD_FINAL_TEXT_LIMIT
+        head = text[:cut].rstrip()
+        tail = text[cut:].lstrip("\n")
+        return f"{head}\n\n…（后续内容见下方）", tail
+
+    async def _status_card_finalize_if_active(
+        self, chat_id: str, content: str, reply_to: Optional[str], metadata: Optional[Dict[str, Any]],
+    ) -> Optional[SendResult]:
+        """Rewrite this turn's stopped status card with the final reply (if one is active)."""
+        if not (content or "").strip():
+            return None
+        key = self._status_card_key(chat_id, metadata)
+        cards = self.__dict__.get("_status_cards", {})
+        st = cards.get(key)
+        if st is None or not st.get("message_id") or st["consumed"] or not st["stopped"]:
+            return None
+        async with st["lock"]:
+            if st["consumed"] or not st["stopped"]:
+                return None
+            card_text, remainder = self._split_status_card_text(content)
+            card = self._render_status_card_final(st, card_text)
+            st["consumed"] = True
+            ok = await self._status_card_patch(st["message_id"], card)
+            if not ok:
+                st["consumed"] = False
+                return None
+            if cards.get(key) is st:
+                cards.pop(key, None)
+            if remainder:
+                result = await self._send_text(chat_id, remainder, reply_to, metadata)
+                if not result.success:
+                    logger.warning("[Feishu] status card remainder send failed: %s", result.error)
+                return result
+            return SendResult(success=True, message_id=st["message_id"])
+
     # --- Outbound — send / edit / send_image / send_voice / … ---
     async def send(
         self, chat_id: str, content: str, reply_to: Optional[str] = None, metadata: Optional[Dict[str, Any]] = None,
     ) -> SendResult:
-        """Send a Feishu message."""
+        """Send a Feishu message; a turn's final reply rewrites its active status card instead."""
+        if not self._client:
+            return SendResult(success=False, error="Not connected")
+        finalized = await self._status_card_finalize_if_active(chat_id, content, reply_to, metadata)
+        if finalized is not None:
+            return finalized
+        return await self._send_text(chat_id, content, reply_to, metadata)
+
+    async def _send_text(
+        self, chat_id: str, content: str, reply_to: Optional[str] = None, metadata: Optional[Dict[str, Any]] = None,
+    ) -> SendResult:
+        """Normal text/post send path (chunked; no status-card interception)."""
         if not self._client:
             return SendResult(success=False, error="Not connected")
 
@@ -3736,9 +4101,46 @@ class FeishuAdapter(BasePlatformAdapter):
             request = self._build_reply_message_request(effective_reply_to, body)
             return await self._run_blocking(self._client.im.v1.message.reply, request)
         if thread_id:
-            # reply→create fallback inside a topic: thread_id as receive_id keeps it in the topic.
-            receive_id, receive_id_type = thread_id, "thread_id"
-        elif chat_id.startswith("feishu_user_id:"):
+            # Feishu's message-create API has NO ``thread_id`` receive_id_type —
+            # the valid values are open_id / union_id / user_id / email /
+            # chat_id.  Posting with ``receive_id_type="thread_id"`` is rejected
+            # with ``99992402 field validation failed`` and the payload is
+            # dropped silently.  Text sends never hit this (they always carry a
+            # reply anchor); caption-less file/audio/video sends do, so any
+            # topic-routed attachment used to vanish (the audio path at
+            # ``_send_uploaded_file_message`` retries on 99992402, nothing else
+            # does).
+            #
+            # Anchor a topic reply instead: reply to the last message in the
+            # thread with ``reply_in_thread=True`` (keeps the payload inside the
+            # topic), then fall back to a plain chat send so it is never lost.
+            anchor = None
+            if isinstance(thread_id, str) and thread_id.startswith("om_"):
+                # ``om_*`` IS a message id (Feishu exposes a reply's root
+                # message as the thread id) — reply to it directly.
+                anchor = thread_id
+            else:
+                # ``omt_*`` topic id: resolve the last message in the topic.
+                anchor = await self._fetch_last_message_in_thread(thread_id)
+            if anchor:
+                body = self._build_reply_message_body(
+                    content=payload, msg_type=msg_type, reply_in_thread=True, uuid_value=str(uuid.uuid4()),
+                )
+                response = await self._run_blocking(
+                    self._client.im.v1.message.reply,
+                    self._build_reply_message_request(anchor, body),
+                )
+                if self._response_succeeded(response):
+                    return response
+                logger.warning(
+                    "[Feishu] Topic reply send failed for thread %s (code %s); falling back to a chat send",
+                    thread_id, getattr(response, "code", None),
+                )
+            else:
+                logger.warning(
+                    "[Feishu] No anchor message found for thread %s; falling back to a chat send", thread_id,
+                )
+        if chat_id.startswith("feishu_user_id:"):
             receive_id, receive_id_type = chat_id.split(":", 1)[1], "user_id"
         else:
             receive_id, receive_id_type = chat_id, "open_id" if chat_id.startswith("ou_") else "chat_id"

@@ -1736,20 +1736,25 @@ class FeishuAdapter(BasePlatformAdapter):
                 status = "in_progress"
             raw_title = str(task.get("title") or "").strip()
             tool, _sep, preview = raw_title.partition(" - ")
-            intent = self._status_step_intent(tool, preview)
+            tool = tool.strip() or "tool"
+            intent = str(task.get("intent") or "").strip() or self._status_step_intent(tool, preview)
             result = str(task.get("result") or "").strip()
             detail = str(task.get("detail") or "").strip()
             entry = st["entries_by_id"].get(tid)
             if entry is None:
-                entry = {"id": tid, "intent": intent, "status": status, "result": result, "detail": detail}
+                entry = {"id": tid, "tool": tool, "preview": preview, "intent": intent,
+                         "status": status, "result": result, "detail": detail}
                 st["entries_by_id"][tid] = entry
                 st["entries"].append(entry)
                 if len(st["entries"]) > 60:
                     dropped = st["entries"].pop(0)
                     st["entries_by_id"].pop(dropped["id"], None)
             else:
-                if preview and intent:
+                if task.get("intent") or preview:
                     entry["intent"] = intent
+                if preview:
+                    entry["preview"] = preview
+                entry["tool"] = tool
                 if result:
                     entry["result"] = result
                 if detail:
@@ -1775,37 +1780,81 @@ class FeishuAdapter(BasePlatformAdapter):
     def _status_code_block(text: str) -> str:
         return "```\n" + str(text or "").replace("```", "` ` `") + "\n```"
 
-    def _status_step_panel(self, entry: Dict[str, Any]) -> Dict[str, Any]:
-        status = entry["status"]
-        intent = entry["intent"]
-        head = f"{self._status_icon(status)} {intent}"
-        if len(head) > 48:
-            head = head[:47] + "…"
-        status_cn = {"in_progress": "进行中", "complete": "已完成", "error": "失败"}.get(status, status)
-        children: List[Dict[str, Any]] = [
-            {"tag": "markdown", "content": f"**状态**：{status_cn}" + (f" · {entry['result']}" if entry.get("result") else "")},
-            {"tag": "markdown", "content": f"**操作**：{intent}"},
-        ]
-        detail = (entry.get("detail") or "").strip()
-        if detail:
-            children.append({"tag": "markdown", "content": self._status_code_block(detail)})
-        elif status == "in_progress":
-            children.append({"tag": "markdown", "content": "等待输出…"})
+    _STATUS_FAMILIES = {
+        "terminal": "shell", "execute_code": "shell", "process_manage": "shell",
+        "web_search": "web", "anysearch": "web", "web_extract": "web",
+        "read_file": "inspect", "search_files": "inspect", "skill_view": "inspect",
+        "write_file": "edit", "patch": "edit", "skill_manage": "edit",
+    }
+
+    @classmethod
+    def _status_family(cls, entry: Dict[str, Any]) -> str:
+        tool = str(entry.get("tool") or "other")
+        return cls._STATUS_FAMILIES.get(tool, tool)
+
+    @classmethod
+    def _status_entry_groups(cls, entries: List[Dict[str, Any]], max_per_group: int = 3) -> List[Dict[str, Any]]:
+        groups: List[Dict[str, Any]] = []
+        for entry in entries:
+            fam = cls._status_family(entry)
+            if groups and groups[-1]["family"] == fam and len(groups[-1]["entries"]) < max_per_group:
+                groups[-1]["entries"].append(entry)
+            else:
+                groups.append({"family": fam, "entries": [entry]})
+        for group in groups:
+            statuses = [e["status"] for e in group["entries"]]
+            group["status"] = ("in_progress" if "in_progress" in statuses
+                               else "error" if "error" in statuses else "complete")
+        return groups
+
+    @classmethod
+    def _status_group_title(cls, group: Dict[str, Any]) -> str:
+        icon = cls._status_icon(group["status"])
+        parts: List[str] = []
+        for entry in group["entries"]:
+            intent = str(entry.get("intent") or "操作").strip()
+            parts.append(intent if len(intent) <= 40 else intent[:39] + "…")
+        text = "；".join(parts)
+        if len(parts) > 1:
+            text += f"（{len(parts)} 步）"
+        if len(text) > 96:
+            text = text[:95] + "…"
+        return f"{icon} {text}"
+
+    def _status_group_panel(self, group: Dict[str, Any]) -> Dict[str, Any]:
+        children: List[Dict[str, Any]] = []
+        for entry in group["entries"]:
+            status = entry["status"]
+            status_cn = {"in_progress": "进行中", "complete": "已完成", "error": "失败"}.get(status, status)
+            meta = f"状态：{status_cn}" + (f" · {entry['result']}" if entry.get("result") else "")
+            children.append({
+                "tag": "markdown",
+                "content": f"{self._status_icon(status)} **{entry['intent']}**\n{meta}",
+            })
+            detail = (entry.get("detail") or "").strip()
+            if detail:
+                children.append({"tag": "markdown", "content": self._status_code_block(detail)})
+            elif status == "in_progress":
+                children.append({"tag": "markdown", "content": "等待输出…"})
+            elif entry.get("preview"):
+                children.append({"tag": "markdown", "content": f"参数：`{str(entry['preview'])[:200]}`"})
         return {
             "tag": "collapsible_panel",
             "expanded": False,
-            "header": {"title": {"tag": "plain_text", "content": head}},
+            "header": {"title": {"tag": "markdown", "content": self._status_group_title(group)}},
             "elements": children,
         }
 
-    def _status_step_panels(self, st: Dict[str, Any], limit: int) -> List[Dict[str, Any]]:
-        entries = st["entries"]
-        hidden = max(0, len(entries) - limit)
+    def _status_step_panels(self, st: Dict[str, Any], limit_groups: int) -> List[Dict[str, Any]]:
+        groups = self._status_entry_groups(st["entries"])
+        hidden = groups[:-limit_groups] if limit_groups and len(groups) > limit_groups else []
+        shown = groups[len(hidden):]
         elements: List[Dict[str, Any]] = []
-        if hidden:
-            elements.append({"tag": "markdown", "content": f"…前面还有 {hidden} 步"})
-        for entry in entries[hidden:]:
-            elements.append(self._status_step_panel(entry))
+        hidden_steps = sum(len(g["entries"]) for g in hidden)
+        if hidden_steps:
+            elements.append({"tag": "markdown", "content": f"…前面还有 {hidden_steps} 步"})
+        for group in shown:
+            elements.append(self._status_group_panel(group))
         return elements
 
     def _render_status_card_progress(self, st: Dict[str, Any]) -> Dict[str, Any]:
@@ -1817,7 +1866,7 @@ class FeishuAdapter(BasePlatformAdapter):
             head = active[-1]["intent"]
             if len(head) > 36:
                 head = head[:35] + "…"
-            summary, color = f"⏳ 正在{head}", "blue"
+            summary, color = f"⏳ {head}", "blue"
         elif errored:
             summary, color = "⚠️ 步骤出错，继续处理…", "orange"
         elif entries:
@@ -1825,14 +1874,14 @@ class FeishuAdapter(BasePlatformAdapter):
         else:
             summary, color = "⏳ 处理中…", "blue"
         summary = f"{summary} · 已用 {elapsed}s"
-        elements = self._status_step_panels(st, 10)
+        elements = self._status_step_panels(st, 6)
         if not elements:
             elements = [{"tag": "markdown", "content": "▋"}]
         return self._status_card_json(summary, color, elements)
 
     def _render_status_card_retire(self, st: Dict[str, Any], summary: str) -> Dict[str, Any]:
         elements: List[Dict[str, Any]] = [{"tag": "markdown", "content": f"**{summary}**"}]
-        panels = self._status_step_panels(st, 10)
+        panels = self._status_step_panels(st, 6)
         if panels:
             elements.append({"tag": "hr"})
             elements.extend(panels)
@@ -1847,7 +1896,7 @@ class FeishuAdapter(BasePlatformAdapter):
         else:
             summary, color = f"✅ 已完成 · 用时 {elapsed}s", "green"
         elements: List[Dict[str, Any]] = []
-        panels = self._status_step_panels(st, 8)
+        panels = self._status_step_panels(st, 5)
         if panels:
             elements.extend(panels)
             elements.append({"tag": "hr"})

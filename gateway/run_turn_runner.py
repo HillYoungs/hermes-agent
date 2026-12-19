@@ -349,14 +349,14 @@ class TurnRunner:
             return text if len(text) <= limit else text[: limit - 3].rstrip() + "..."
 
         def visible_tasks(self) -> List[Dict[str, str]]:
-            return [self.tasks[task_id] for task_id in self.task_order[-8:]]
+            return [self.tasks[task_id] for task_id in self.task_order[-24:]]
 
         def fallback_text(self) -> str:
             labels = {"in_progress": "running", "complete": "complete", "error": "error"}
             lines = [f"- {t['title']} - {labels.get(t['status'], t['status'])}" for t in self.visible_tasks()]
             return "Hermes is working\n" + "\n".join(lines)
 
-        def _upsert(self, call_id: str, title: str, result: str = "", detail: str = "") -> Dict[str, str]:
+        def _upsert(self, call_id: str, title: str, result: str = "", detail: str = "", intent: str = "") -> Dict[str, str]:
             if call_id not in self.tasks:
                 self.task_order.append(call_id)
             existing = self.tasks.get(call_id) or {}
@@ -364,6 +364,7 @@ class TurnRunner:
                 "id": call_id, "title": self._compact(title), "status": "in_progress",
                 "result": self._compact(result, 120) if result else str(existing.get("result") or ""),
                 "detail": self._detail_clamp(detail, 1400) if detail else str(existing.get("detail") or ""),
+                "intent": self._compact(intent, 180) if intent else str(existing.get("intent") or ""),
             }
             return self.tasks[call_id]
 
@@ -378,11 +379,12 @@ class TurnRunner:
             tool_name = str(raw.get("tool_name") or "tool")
             if event_type == "tool.started":
                 preview = self._compact(raw.get("preview"), 64)
-                self._upsert(call_id, f"{tool_name} - {preview}" if preview else tool_name)
+                self._upsert(call_id, f"{tool_name} - {preview}" if preview else tool_name,
+                             intent=str(raw.get("intent") or ""))
                 return True
             # Completion-only events are rare but valid on some runtimes; keep their real ID instead
             # of guessing a same-name pending call.
-            task = self.tasks.get(call_id) or self._upsert(call_id, tool_name)
+            task = self.tasks.get(call_id) or self._upsert(call_id, tool_name, intent=str(raw.get("intent") or ""))
             task["status"] = "error" if raw.get("is_error") else "complete"
             result_text = str(raw.get("result") or "").strip()
             if result_text:
@@ -805,6 +807,169 @@ class TurnRunner:
     # agent.tool_start_callback / agent.tool_complete_callback so start/completion events correlate by the
     # REAL tool-call id — the name-correlated text events in progress_callback would duplicate cards and
     # mispair concurrent calls to the same tool.
+    @staticmethod
+    def _native_tool_intent(tool_name: str, args: Any) -> str:
+        """Human sentence describing what this tool call is trying to do."""
+        name = str(tool_name or "tool").strip() or "tool"
+        a = args if isinstance(args, dict) else {}
+
+        def text(*keys: str) -> str:
+            for k in keys:
+                v = a.get(k)
+                if isinstance(v, str) and v.strip():
+                    return v.strip()
+                if isinstance(v, (int, float)):
+                    return str(v)
+            return ""
+
+        def short(s: Any, n: int = 48) -> str:
+            t = re.sub(r"\s+", " ", str(s or "")).strip()
+            return t if len(t) <= n else t[: n - 1].rstrip() + "…"
+
+        def path_label(p: Any) -> str:
+            parts = [x for x in str(p or "").replace("\\", "/").split("/") if x]
+            return "/".join(parts[-2:]) if len(parts) > 1 else (parts[0] if parts else "")
+
+        def script_hint(src: str) -> str:
+            low = src.lower()
+            if "sqlite3" in low or "select " in low and " from " in low:
+                return "用脚本查询本机数据库"
+            if "hermes_tools" in low:
+                return "用脚本检查 Hermes 的数据和状态"
+            if "journalctl" in low or "systemctl" in low:
+                return "用脚本检查系统服务和日志"
+            if "curl" in low or "urllib" in low or "requests." in low:
+                return "用脚本请求接口核对状态"
+            if "json" in low:
+                return "用脚本读取并核对本地数据"
+            return "运行 Python 脚本处理数据"
+
+        if name == "session_search":
+            q = short(text("query"), 40)
+            return f"查询历史会话中与「{q}」相关的内容" if q else "翻阅历史会话"
+        if name in ("web_search", "anysearch"):
+            q = short(text("query"), 50)
+            return f"搜索「{q}」的相关资料" if q else "搜索网络资料"
+        if name == "web_extract":
+            url = text("url", "urls")
+            return f"读取网页内容：{short(url, 40)}" if url else "读取网页内容"
+        if name == "read_file":
+            return f"读取文件 {path_label(text('path'))}" if text("path") else "读取文件内容"
+        if name == "write_file":
+            return f"写入文件 {path_label(text('path'))}" if text("path") else "写入文件"
+        if name == "patch":
+            return f"修改文件 {path_label(text('path'))}" if text("path") else "修改文件内容"
+        if name == "search_files":
+            pat = short(text("pattern"), 30)
+            where = path_label(text("path")) or "工作区"
+            return f"在 {where} 中查找「{pat}」" if pat else f"查找{where}下的文件"
+        if name == "execute_code":
+            return script_hint(text("code"))
+        if name == "terminal":
+            cmd = text("command", "cmd")
+            low = cmd.lower()
+            if "systemctl" in low:
+                m = re.search(r"systemctl\s+([a-z-]+)\s+([^\s;&|]+)", cmd)
+                verb = {"status": "查看", "restart": "重启", "start": "启动", "stop": "停止",
+                        "is-active": "检查", "is-enabled": "检查"}.get(m.group(1), "检查") if m else "检查"
+                svc = short(m.group(2), 32) if m else "系统服务"
+                return f"{verb} {svc} 服务的运行状态" if verb == "查看" else f"{verb} {svc} 服务"
+            if "journalctl" in low:
+                return "查看系统服务日志"
+            if " <<" in low or "<<" in cmd:
+                body = cmd.split("\n", 1)[1] if "\n" in cmd else cmd
+                if "sqlite3" in body.lower():
+                    return "用脚本查询本机会话数据库"
+                if "hermes" in body.lower():
+                    return "用脚本检查 Hermes 的运行状态"
+                return script_hint(body)
+            if "sqlite3" in low:
+                return "查询本地 SQLite 数据库"
+            if "curl " in low or low.startswith("curl"):
+                return "请求接口检查服务响应"
+            if "pytest" in low or "npm test" in low or "pnpm test" in low:
+                return "运行测试验证改动"
+            if re.search(r"\bgit\b", low):
+                sub = text("")
+                m = re.search(r"\bgit\s+([a-z-]+)", cmd)
+                gv = {"status": "查看仓库变更状态", "diff": "查看代码改动差异", "log": "查看提交历史",
+                      "remote": "查看仓库远端配置", "fetch": "拉取远端更新", "pull": "拉取远端更新",
+                      "push": "推送本地提交", "commit": "提交本地改动", "branch": "查看分支信息",
+                      "checkout": "切换代码分支", "add": "暂存改动文件"}.get(m.group(1) if m else "", "检查代码仓库状态")
+                return gv
+            if re.search(r"\b(rg|grep|ag)\b", low):
+                m = re.search(r"(?:rg|grep|ag)\s+(?:-[a-z-]+\s+)*['\"]?([^'\"\s|]+)", cmd)
+                return f"搜索包含「{short(m.group(1), 28)}」的内容" if m else "搜索文本内容"
+            if re.search(r"^\s*(ls|find|tree|du|df)\b", low):
+                return "查看目录和文件信息"
+            if re.search(r"^\s*(cat|head|tail|sed|wc|stat)\b", low):
+                return f"查看文件内容：{short(cmd, 44)}"
+            if re.search(r"^\s*(cp|mv|rm|mkdir|chmod|chown|ln)\b", low):
+                return f"整理文件：{short(cmd, 44)}"
+            first = next((ln.strip() for ln in cmd.splitlines() if ln.strip()), "")
+            return f"运行命令：{short(first, 44)}" if first else "执行终端操作"
+        if name == "skill_view":
+            return f"查看技能「{short(text('name'), 30)}」" if text("name") else "查看技能说明"
+        if name == "skill_manage":
+            return f"更新技能「{short(text('name'), 30)}」" if text("name") else "维护技能"
+        if name == "skills_list":
+            return "查看可用技能列表"
+        if name == "memory":
+            return "更新长期记忆"
+        if name == "delegate_task":
+            goal = ""
+            tasks = a.get("tasks")
+            if isinstance(tasks, list) and tasks and isinstance(tasks[0], dict):
+                goal = str(tasks[0].get("goal") or "")
+            goal = goal or text("goal", "message", "prompt")
+            return f"派出子代理处理：{short(goal, 42)}" if goal else "派出子代理处理子任务"
+        if name == "vision_analyze":
+            return f"分析图片：{short(text('question'), 36)}" if text("question") else "识别图片内容"
+        if name == "browser_navigate":
+            return f"打开网页：{short(text('url'), 44)}" if text("url") else "打开网页"
+        if name == "browser_snapshot":
+            return "读取当前网页内容"
+        if name == "browser_click":
+            return f"点击页面元素：{short(text('ref'), 24)}" if text("ref") else "点击页面元素"
+        if name == "browser_type":
+            return "在网页中填写内容"
+        if name == "browser_console":
+            return "检查网页脚本的运行结果"
+        if name == "clarify":
+            qs = a.get("questions")
+            q = ""
+            if isinstance(qs, list) and qs and isinstance(qs[0], dict):
+                q = str(qs[0].get("question") or "")
+            q = q or text("question")
+            return f"向你确认：{short(q, 38)}" if q else "向你确认下一步怎么处理"
+        if name == "text_to_speech":
+            return "生成语音消息"
+        if name == "todo_list":
+            return "更新任务清单"
+        if name == "process_manage":
+            return f"管理后台进程（{text('action') or '查看'}）"
+        if name == "cronjob_manage":
+            return "管理定时任务"
+        if name == "feishu_doc_read":
+            return "读取飞书文档"
+        if name.startswith("feishu_drive_"):
+            return "查看飞书文档的评论"
+        if name.startswith("mcp__amap__"):
+            return "查询高德地图地点信息"
+        if name.startswith("mcp__siyuan_note__"):
+            return "访问思源知识库笔记"
+        if name.startswith("mcp__xiaohongshu__"):
+            return "读取小红书内容"
+        if name.startswith("mcp__ssh_mcp_server__"):
+            return "在远程服务器上执行操作"
+        preview = ""
+        try:
+            from agent.display import build_tool_preview
+            preview = build_tool_preview(name, a, max_len=48) or ""
+        except Exception:
+            preview = ""
+        return f"使用 {name}" + (f" 处理：{short(preview, 40)}" if preview else "")
+
     def native_tool_start_callback(self, call_id, tool_name, args):
         """Queue an ID-correlated native progress start from the agent thread."""
         if not self._native_card_gate():
@@ -814,6 +979,7 @@ class TurnRunner:
         self._ctx.progress_queue.put({
             "type": "tool.started", "tool_call_id": str(call_id or ""), "tool_name": name,
             "preview": build_tool_preview(name, args or {}, max_len=64) or "",
+            "intent": self._native_tool_intent(name, args or {}),
         })
 
     @staticmethod

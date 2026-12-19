@@ -1709,6 +1709,7 @@ class FeishuAdapter(BasePlatformAdapter):
                 "message_id": None, "entries": [], "entries_by_id": {},
                 "started": time.monotonic(), "last_patch": 0.0, "last_render": "",
                 "stopped": False, "consumed": False, "lock": asyncio.Lock(),
+                "stage_summaries": {}, "summarizers": set(),
             }
             cards[key] = st
         return st
@@ -1725,7 +1726,7 @@ class FeishuAdapter(BasePlatformAdapter):
             preview = preview[:61].rstrip() + "..."
         return f"{action}：{preview}"
 
-    def _status_card_merge(self, st: Dict[str, Any], tasks: Any) -> None:
+    def _status_card_merge(self, key: str, st: Dict[str, Any], tasks: Any) -> None:
         for task in tasks or []:
             if not isinstance(task, dict):
                 continue
@@ -1743,13 +1744,15 @@ class FeishuAdapter(BasePlatformAdapter):
             stage_key = str(task.get("stage_key") or "").strip()
             stage_name = str(task.get("stage_name") or "").strip()
             stage_title = str(task.get("stage_title") or "").strip()
+            plan = str(task.get("plan") or "").strip()
             result = str(task.get("result") or "").strip()
             detail = str(task.get("detail") or "").strip()
             entry = st["entries_by_id"].get(tid)
             if entry is None:
                 entry = {"id": tid, "tool": tool, "preview": preview, "intent": intent,
                          "label": label, "stage_key": stage_key, "stage_name": stage_name,
-                         "stage_title": stage_title, "status": status, "result": result, "detail": detail}
+                         "stage_title": stage_title, "plan": plan,
+                         "status": status, "result": result, "detail": detail}
                 st["entries_by_id"][tid] = entry
                 st["entries"].append(entry)
                 if len(st["entries"]) > 60:
@@ -1764,6 +1767,8 @@ class FeishuAdapter(BasePlatformAdapter):
                     entry["stage_key"] = stage_key
                     entry["stage_name"] = stage_name
                     entry["stage_title"] = stage_title
+                if plan:
+                    entry["plan"] = plan
                 if preview:
                     entry["preview"] = preview
                 entry["tool"] = tool
@@ -1772,6 +1777,95 @@ class FeishuAdapter(BasePlatformAdapter):
                 if detail:
                     entry["detail"] = detail
                 entry["status"] = status
+
+            # One lightweight background summary per detected stage: replace the heuristic
+            # title with what the model actually said it was about to do (thinking/text before
+            # the tool call). Never awaited by the turn loop or tool execution.
+            if stage_key and plan and st.setdefault("stage_summaries", {}).get(stage_key) is None:
+                st["stage_summaries"][stage_key] = "pending"
+                self._status_card_schedule_stage_summary(key, st, stage_key, entry)
+
+    _STATUS_SUMMARY_SYSTEM = (
+        "你为任务状态卡片生成阶段标题。根据助手调用工具前的说明或思考，用 6 到 16 个汉字概括"
+        "这一阶段在做什么（例如“查询 SMSPool 报价”“检查服务日志”）。只输出标题本身，不要标点、"
+        "引号、解释、英文、路径、命令、代码或网址。"
+    )
+
+    @staticmethod
+    def _clean_stage_summary(raw: str) -> str:
+        text = str(raw or "").strip()
+        if not text:
+            return ""
+        lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+        text = lines[0] if lines else ""
+        text = re.sub(r"^[#*\-\s>]+", "", text)
+        text = re.sub(r"^(阶段标题|标题|阶段)[:：]\s*", "", text)
+        text = text.strip(" \t\"'“”‘’`*。.！!？?；;，,：:")
+        if not text or text.isascii():
+            return ""
+        if len(text) > 18:
+            text = text[:17].rstrip() + "…"
+        return text
+
+    def _status_card_schedule_stage_summary(self, key: str, st: Dict[str, Any], stage_key: str, entry: Dict[str, Any]) -> None:
+        """Fire-and-forget aux call for one stage's title; never awaited by the turn loop."""
+        try:
+            task = asyncio.create_task(
+                self._status_card_summarize_stage(key, st, stage_key, dict(entry))
+            )
+        except RuntimeError:
+            st.setdefault("stage_summaries", {})[stage_key] = "failed"
+            return
+        tasks = st.setdefault("summarizers", set())
+        tasks.add(task)
+        task.add_done_callback(tasks.discard)
+
+    async def _status_card_summarize_stage(self, key: str, st: Dict[str, Any], stage_key: str,
+                                           entry: Dict[str, Any]) -> None:
+        title = ""
+        try:
+            from agent.auxiliary_client import async_call_llm, extract_content_or_reasoning
+            plan = str(entry.get("plan") or "").strip()[:900]
+            hint = str(entry.get("label") or entry.get("tool") or "").strip()
+            detail = str(entry.get("intent") or "").strip()[:120]
+            prompt = (
+                f"下一步工具：{hint}\n工具意图：{detail}\n助手调用前的说明/思考：\n{plan}\n\n"
+                "请只给出这一阶段的 6-16 字中文标题。"
+            )
+            resp = await async_call_llm(
+                task="title_generation", max_tokens=48, temperature=0, timeout=8,
+                messages=[{"role": "system", "content": self._STATUS_SUMMARY_SYSTEM},
+                          {"role": "user", "content": prompt}],
+            )
+            title = self._clean_stage_summary(extract_content_or_reasoning(resp))
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.debug("[Feishu] status card stage summary failed: %s", exc)
+        async with st["lock"]:
+            st.setdefault("stage_summaries", {})[stage_key] = title or "failed"
+            if not title or st.get("consumed"):
+                return
+            changed = False
+            for item in st.get("entries", []):
+                if str(item.get("stage_key") or "") == stage_key:
+                    item["stage_title"] = title
+                    changed = True
+            if not changed or not st.get("message_id"):
+                return
+            card = self._render_status_card_progress(st)
+            payload = json.dumps(card, ensure_ascii=False)
+            if payload == st.get("last_render"):
+                return
+            wait = self._STATUS_CARD_MIN_INTERVAL - (time.monotonic() - float(st.get("last_patch") or 0.0))
+            if wait > 0:
+                await asyncio.sleep(wait)
+            if st.get("consumed"):
+                return
+            ok = await self._status_card_patch(st["message_id"], card)
+            if ok:
+                st["last_patch"] = time.monotonic()
+                st["last_render"] = payload
 
     @staticmethod
     def _status_icon(status: str) -> str:
@@ -1804,6 +1898,9 @@ class FeishuAdapter(BasePlatformAdapter):
         task = st.pop("ticker", None)
         if task is not None and not task.done():
             task.cancel()
+        for sub in list(st.pop("summarizers", set()) or ()):
+            if sub is not None and not sub.done():
+                sub.cancel()
 
     async def _status_card_ticker(self, key: str, st: Dict[str, Any]) -> None:
         """Keep the elapsed-time header ticking while a long tool call produces no events."""
@@ -2053,7 +2150,7 @@ class FeishuAdapter(BasePlatformAdapter):
         async with st["lock"]:
             if st["stopped"] or st["consumed"]:
                 return SendResult(success=True, message_id=st.get("message_id"))
-            self._status_card_merge(st, tasks)
+            self._status_card_merge(key, st, tasks)
             card = self._render_status_card_progress(st)
             payload = json.dumps(card, ensure_ascii=False)
             if payload == st["last_render"]:

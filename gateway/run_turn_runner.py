@@ -358,7 +358,7 @@ class TurnRunner:
             return "Hermes is working\n" + "\n".join(lines)
 
         def _upsert(self, call_id: str, title: str, result: str = "", detail: str = "", intent: str = "", label: str = "",
-                    stage_key: str = "", stage_name: str = "", stage_title: str = "") -> Dict[str, str]:
+                    stage_key: str = "", stage_name: str = "", stage_title: str = "", plan: str = "") -> Dict[str, str]:
             if call_id not in self.tasks:
                 self.task_order.append(call_id)
             existing = self.tasks.get(call_id) or {}
@@ -371,6 +371,7 @@ class TurnRunner:
                 "stage_key": stage_key or str(existing.get("stage_key") or ""),
                 "stage_name": self._compact(stage_name, 40) if stage_name else str(existing.get("stage_name") or ""),
                 "stage_title": self._compact(stage_title, 60) if stage_title else str(existing.get("stage_title") or ""),
+                "plan": self._detail_clamp(plan, 1000) if plan else str(existing.get("plan") or ""),
             }
             return self.tasks[call_id]
 
@@ -403,7 +404,8 @@ class TurnRunner:
                              intent=str(raw.get("intent") or ""), label=str(raw.get("label") or ""),
                              stage_key=str(stage.get("stage_key") or ""),
                              stage_name=str(stage.get("stage_name") or ""),
-                             stage_title=str(stage.get("stage_title") or ""))
+                             stage_title=str(stage.get("stage_title") or ""),
+                             plan=str(raw.get("plan") or ""))
                 return True
             # Completion-only events are rare but valid on some runtimes; keep their real ID instead
             # of guessing a same-name pending call.
@@ -1168,12 +1170,27 @@ class TurnRunner:
         from agent.display import build_tool_preview
         name = str(tool_name or "tool")
         stage_key, stage_name, stage_title = self._native_tool_stage(name, args or {})
+        plan = ""
+        agent = None
+        with suppress(Exception):
+            if self._ctx is not None and self._ctx.agent_holder:
+                agent = self._ctx.agent_holder[0]
+        if agent is not None:
+            text = str(getattr(agent, "_status_card_pre_tool_text", "") or "").strip()
+            think = str(getattr(agent, "_status_card_pre_tool_reasoning", "") or "").strip()
+            parts = []
+            if text:
+                parts.append("说明：" + text[:500])
+            if think:
+                parts.append("思考：" + think[:700])
+            plan = "\n".join(parts)[:1200]
         self._ctx.progress_queue.put({
             "type": "tool.started", "tool_call_id": str(call_id or ""), "tool_name": name,
             "preview": build_tool_preview(name, args or {}, max_len=64) or "",
             "intent": self._native_tool_intent(name, args or {}),
             "label": self._native_tool_label(name, args or {}),
             "stage_key": stage_key, "stage_name": stage_name, "stage_title": stage_title,
+            "plan": plan,
         })
 
     @staticmethod

@@ -151,6 +151,17 @@ def run_tool_round(
         with suppress(Exception):
             agent.stream_delta_callback(None)
 
+    # Snapshot the model's visible text + thinking before this tool batch so the gateway's
+    # status card can label the phase asynchronously without touching the main turn.
+    try:
+        agent._status_card_pre_tool_text = str(agent._interim_assistant_visible_text(assistant_msg) or "")[:800]
+        agent._status_card_pre_tool_reasoning = str(
+            assistant_msg.get("reasoning_content") or assistant_msg.get("reasoning") or ""
+        )[:1200]
+    except Exception:
+        agent._status_card_pre_tool_text = ""
+        agent._status_card_pre_tool_reasoning = ""
+
     agent._execute_tool_calls(assistant_message, messages, effective_task_id, api_call_count)
 
     if getattr(agent, "_incremental_persistence_failed", False):

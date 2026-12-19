@@ -1740,12 +1740,16 @@ class FeishuAdapter(BasePlatformAdapter):
             tool = tool.strip() or "tool"
             intent = str(task.get("intent") or "").strip() or self._status_step_intent(tool, preview)
             label = str(task.get("label") or "").strip() or self._STATUS_STEP_ACTIONS.get(tool, "处理操作")
+            stage_key = str(task.get("stage_key") or "").strip()
+            stage_name = str(task.get("stage_name") or "").strip()
+            stage_title = str(task.get("stage_title") or "").strip()
             result = str(task.get("result") or "").strip()
             detail = str(task.get("detail") or "").strip()
             entry = st["entries_by_id"].get(tid)
             if entry is None:
                 entry = {"id": tid, "tool": tool, "preview": preview, "intent": intent,
-                         "label": label, "status": status, "result": result, "detail": detail}
+                         "label": label, "stage_key": stage_key, "stage_name": stage_name,
+                         "stage_title": stage_title, "status": status, "result": result, "detail": detail}
                 st["entries_by_id"][tid] = entry
                 st["entries"].append(entry)
                 if len(st["entries"]) > 60:
@@ -1756,6 +1760,10 @@ class FeishuAdapter(BasePlatformAdapter):
                     entry["intent"] = intent
                 if task.get("label"):
                     entry["label"] = label
+                if stage_key:
+                    entry["stage_key"] = stage_key
+                    entry["stage_name"] = stage_name
+                    entry["stage_title"] = stage_title
                 if preview:
                     entry["preview"] = preview
                 entry["tool"] = tool
@@ -1843,8 +1851,32 @@ class FeishuAdapter(BasePlatformAdapter):
     def _status_entry_groups(cls, entries: List[Dict[str, Any]], max_per_group: int = 3) -> List[Dict[str, Any]]:
         groups: List[Dict[str, Any]] = []
         for entry in entries:
+            stage_key = str(entry.get("stage_key") or "").strip()
+            if stage_key:
+                if (groups and groups[-1].get("stage_key") == stage_key
+                        and len(groups[-1]["entries"]) < 16):
+                    entry_title = str(entry.get("stage_title") or "").strip()
+                    current_title = str(groups[-1].get("stage_title") or "").strip()
+                    if entry_title and (not current_title or current_title.endswith("相关操作")) and not entry_title.endswith("相关操作"):
+                        groups[-1]["stage_title"] = entry_title
+                    groups[-1]["entries"].append(entry)
+                else:
+                    groups.append({
+                        "family": "stage", "stage_key": stage_key,
+                        "stage_name": str(entry.get("stage_name") or ""),
+                        "stage_title": str(entry.get("stage_title") or ""),
+                        "entries": [entry],
+                    })
+                continue
+            # A step without its own detected target belongs to the phase currently in progress
+            # (e.g. parsing the file fetched for the site we are checking); otherwise fall back
+            # to small same-tool-family groups.
+            if groups and groups[-1].get("stage_key"):
+                groups[-1]["entries"].append(entry)
+                continue
             fam = cls._status_family(entry)
-            if groups and groups[-1]["family"] == fam and len(groups[-1]["entries"]) < max_per_group:
+            if (groups and not groups[-1].get("stage_key") and groups[-1]["family"] == fam
+                    and len(groups[-1]["entries"]) < max_per_group):
                 groups[-1]["entries"].append(entry)
             else:
                 groups.append({"family": fam, "entries": [entry]})
@@ -1859,6 +1891,14 @@ class FeishuAdapter(BasePlatformAdapter):
     @classmethod
     def _status_group_title(cls, group: Dict[str, Any]) -> str:
         icon = cls._status_icon(group["status"])
+        count = len(group["entries"])
+        suffix = f"（{count} 步）" if count > 1 else ""
+        if group.get("stage_title"):
+            text = str(group["stage_title"]).strip().replace("\n", " ")
+            room = cls._STATUS_GROUP_TITLE_MAX - len(suffix)
+            if len(text) > room:
+                text = text[: max(1, room - 1)].rstrip("、 ") + "…"
+            return f"{icon} {text}{suffix}"
         labels: List[str] = []
         for entry in group["entries"]:
             label = str(entry.get("label") or entry.get("intent") or "处理操作").strip().replace("\n", " ")
@@ -1866,7 +1906,6 @@ class FeishuAdapter(BasePlatformAdapter):
                 label = label[:13] + "…"
             labels.append(label)
         text = "、".join(labels)
-        suffix = f"（{len(labels)} 步）" if len(labels) > 1 else ""
         room = cls._STATUS_GROUP_TITLE_MAX - len(suffix)
         if len(text) > room:
             text = text[: max(1, room - 1)].rstrip("、 ") + "…"

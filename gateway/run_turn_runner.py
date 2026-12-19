@@ -336,6 +336,7 @@ class TurnRunner:
         # dynamically so the state is visible where it lives.
         publication_suppressed: bool = False
         anonymous_seq: int = 0
+        open_stage: Optional[Dict[str, str]] = None
 
         @staticmethod
         def _compact(value: Any, limit: int = 120) -> str:
@@ -356,7 +357,8 @@ class TurnRunner:
             lines = [f"- {t['title']} - {labels.get(t['status'], t['status'])}" for t in self.visible_tasks()[-24:]]
             return "Hermes is working\n" + "\n".join(lines)
 
-        def _upsert(self, call_id: str, title: str, result: str = "", detail: str = "", intent: str = "", label: str = "") -> Dict[str, str]:
+        def _upsert(self, call_id: str, title: str, result: str = "", detail: str = "", intent: str = "", label: str = "",
+                    stage_key: str = "", stage_name: str = "", stage_title: str = "") -> Dict[str, str]:
             if call_id not in self.tasks:
                 self.task_order.append(call_id)
             existing = self.tasks.get(call_id) or {}
@@ -366,6 +368,9 @@ class TurnRunner:
                 "detail": self._detail_clamp(detail, 1400) if detail else str(existing.get("detail") or ""),
                 "intent": self._compact(intent, 180) if intent else str(existing.get("intent") or ""),
                 "label": self._compact(label, 24) if label else str(existing.get("label") or ""),
+                "stage_key": stage_key or str(existing.get("stage_key") or ""),
+                "stage_name": self._compact(stage_name, 40) if stage_name else str(existing.get("stage_name") or ""),
+                "stage_title": self._compact(stage_title, 60) if stage_title else str(existing.get("stage_title") or ""),
             }
             return self.tasks[call_id]
 
@@ -378,14 +383,35 @@ class TurnRunner:
                 self.anonymous_seq += 1
                 call_id = f"anonymous_{self.anonymous_seq}"
             tool_name = str(raw.get("tool_name") or "tool")
+            stage_key = str(raw.get("stage_key") or "").strip()
+            if stage_key:
+                previous = self.open_stage or {}
+                stage_title = str(raw.get("stage_title") or "").strip()
+                if previous.get("stage_key") == stage_key:
+                    previous_title = str(previous.get("stage_title") or "").strip()
+                    if previous_title and (not stage_title or stage_title.endswith("相关操作")):
+                        stage_title = previous_title
+                self.open_stage = {
+                    "stage_key": stage_key,
+                    "stage_name": str(raw.get("stage_name") or "").strip(),
+                    "stage_title": stage_title,
+                }
+            stage = self.open_stage or {}
             if event_type == "tool.started":
                 preview = self._compact(raw.get("preview"), 64)
                 self._upsert(call_id, f"{tool_name} - {preview}" if preview else tool_name,
-                             intent=str(raw.get("intent") or ""), label=str(raw.get("label") or ""))
+                             intent=str(raw.get("intent") or ""), label=str(raw.get("label") or ""),
+                             stage_key=str(stage.get("stage_key") or ""),
+                             stage_name=str(stage.get("stage_name") or ""),
+                             stage_title=str(stage.get("stage_title") or ""))
                 return True
             # Completion-only events are rare but valid on some runtimes; keep their real ID instead
             # of guessing a same-name pending call.
-            task = self.tasks.get(call_id) or self._upsert(call_id, tool_name, intent=str(raw.get("intent") or ""), label=str(raw.get("label") or ""))
+            task = self.tasks.get(call_id) or self._upsert(
+                call_id, tool_name, intent=str(raw.get("intent") or ""), label=str(raw.get("label") or ""),
+                stage_key=str(stage.get("stage_key") or ""), stage_name=str(stage.get("stage_name") or ""),
+                stage_title=str(stage.get("stage_title") or ""),
+            )
             task["status"] = "error" if raw.get("is_error") else "complete"
             result_text = str(raw.get("result") or "").strip()
             if result_text:
@@ -1074,17 +1100,80 @@ class TurnRunner:
             return "执行系统命令"
         return "调用工具处理"
 
+    @staticmethod
+    def _native_tool_stage(tool_name: str, args: Any) -> "tuple[str, str, str]":
+        """Detect the task target (site/product) so status-card groups follow one phase each."""
+        def flatten(value: Any, depth: int = 0) -> str:
+            if depth > 3:
+                return ""
+            if isinstance(value, str):
+                return value[:4000]
+            if isinstance(value, dict):
+                return " ".join(
+                    flatten(v, depth + 1) for k, v in value.items()
+                    if isinstance(k, str) and k.lower() not in {"api_key", "token", "password", "secret"}
+                )
+            if isinstance(value, (list, tuple)):
+                return " ".join(flatten(v, depth + 1) for v in value[:8])
+            return ""
+
+        raw = flatten(args or {})
+        if not raw.strip():
+            return "", "", ""
+        low = raw.lower()
+        skip = {
+            "github.com", "raw.githubusercontent.com", "githubusercontent.com", "google.com",
+            "baidu.com", "bing.com", "feishu.cn", "larksuite.com", "npmjs.com", "pypi.org",
+            "hub.docker.com", "docker.com", "cloudflare.com", "api.github.com", "gitee.com",
+            "jsdelivr.net", "unpkg.com", "wikipedia.org",
+        }
+        hosts = re.findall(
+            r"\b(?:https?://)?(?:www\.)?([a-z0-9][a-z0-9.-]*\.(?:com|net|org|io|ai|co|cn|me|pro|dev|"
+            r"app|xyz|info|ru|gg|to|cc|tv|top|site|online|shop|store|biz|vip|club|link|live))\b",
+            low,
+        )
+        pretty = {"5sim": "5SIM", "smspool": "SMSPool", "herosms": "HeroSMS", "grizzlysms": "GrizzlySMS"}
+        for host in hosts:
+            h = host.strip(".")
+            if h in skip or any(h.endswith("." + s) for s in skip):
+                continue
+            parts = h.split(".")
+            if len(parts) < 2:
+                continue
+            root = parts[-2]
+            if root in {"githubusercontent", "api", "raw", "www"} and len(parts) >= 3:
+                root = parts[-3]
+            key = re.sub(r"[^a-z0-9]", "", root)
+            if not key or key in {"gov", "edu"}:
+                continue
+            pat = r"(?i)(?<![a-z0-9])" + r"[\s_\-]?".join(re.escape(p) for p in root.split("-")) + r"(?![a-z0-9])"
+            m = re.search(pat, raw)
+            brand = m.group(0).strip() if m else root
+            if brand.islower():
+                brand = brand.upper() if len(brand) <= 4 and any(c.isdigit() for c in brand) else brand.capitalize()
+            brand = pretty.get(key, brand)
+            if any(k in low for k in ("报价", "价格", "单价", "price", "pricing", "prices")):
+                title = f"查询 {brand} 报价"
+            elif any(k in low for k in ("评价", "口碑", "评测", "背景", "工商", "whois", "靠谱", "安全")):
+                title = f"核实 {brand} 评价"
+            else:
+                title = f"{brand} 相关操作"
+            return key, brand, title
+        return "", "", ""
+
     def native_tool_start_callback(self, call_id, tool_name, args):
         """Queue an ID-correlated native progress start from the agent thread."""
         if not self._native_card_gate():
             return
         from agent.display import build_tool_preview
         name = str(tool_name or "tool")
+        stage_key, stage_name, stage_title = self._native_tool_stage(name, args or {})
         self._ctx.progress_queue.put({
             "type": "tool.started", "tool_call_id": str(call_id or ""), "tool_name": name,
             "preview": build_tool_preview(name, args or {}, max_len=64) or "",
             "intent": self._native_tool_intent(name, args or {}),
             "label": self._native_tool_label(name, args or {}),
+            "stage_key": stage_key, "stage_name": stage_name, "stage_title": stage_title,
         })
 
     @staticmethod

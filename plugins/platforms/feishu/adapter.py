@@ -2078,7 +2078,8 @@ class FeishuAdapter(BasePlatformAdapter):
             elements.extend(panels)
         return self._status_card_json(summary, "grey", elements)
 
-    def _render_status_card_final(self, st: Dict[str, Any], text: str) -> Dict[str, Any]:
+    def _render_status_card_final(self, st: Dict[str, Any]) -> Dict[str, Any]:
+        """Completed operation-chain card: summary + collapsed steps, no final reply text."""
         entries = st["entries"]
         elapsed = max(0, int(time.monotonic() - st["started"]))
         has_error = any(e["status"] == "error" for e in entries)
@@ -2087,11 +2088,11 @@ class FeishuAdapter(BasePlatformAdapter):
         else:
             summary, color = f"✅ 已完成 · 用时 {elapsed}s", "green"
         elements: List[Dict[str, Any]] = []
-        panels = self._status_step_panels(st, 10)
+        panels = self._status_step_panels(st, 12)
         if panels:
             elements.extend(panels)
             elements.append({"tag": "hr"})
-        elements.append({"tag": "markdown", "content": text or "（无文字回复）"})
+        elements.append({"tag": "markdown", "content": "**最终回复见下方消息**"})
         return self._status_card_json(summary, color, elements)
 
     async def _status_card_patch(self, message_id: str, card: Dict[str, Any]) -> bool:
@@ -2249,46 +2250,34 @@ class FeishuAdapter(BasePlatformAdapter):
         return f"{head}\n\n…（后续内容见下方）", tail
 
     async def _status_card_finalize_if_active(
-        self, chat_id: str, content: str, reply_to: Optional[str], metadata: Optional[Dict[str, Any]],
-    ) -> Optional[SendResult]:
-        """Rewrite this turn's stopped status card with the final reply (if one is active)."""
-        if not (content or "").strip():
-            return None
+        self, chat_id: str, metadata: Optional[Dict[str, Any]],
+    ) -> None:
+        """Mark this turn's stopped status card done (chain only); the final reply is a normal message."""
         key = self._status_card_key(chat_id, metadata)
         cards = self.__dict__.get("_status_cards", {})
         st = cards.get(key)
         if st is None or not st.get("message_id") or st["consumed"] or not st["stopped"]:
-            return None
+            return
         async with st["lock"]:
             if st["consumed"] or not st["stopped"]:
-                return None
-            card_text, remainder = self._split_status_card_text(content)
-            card = self._render_status_card_final(st, card_text)
+                return
+            card = self._render_status_card_final(st)
             st["consumed"] = True
             ok = await self._status_card_patch(st["message_id"], card)
             if not ok:
-                st["consumed"] = False
-                return None
+                logger.warning("[Feishu] status card finalize failed; final reply still sends as a normal message")
             if cards.get(key) is st:
                 self._status_card_stop_ticker(st)
                 cards.pop(key, None)
-            if remainder:
-                result = await self._send_text(chat_id, remainder, reply_to, metadata)
-                if not result.success:
-                    logger.warning("[Feishu] status card remainder send failed: %s", result.error)
-                return result
-            return SendResult(success=True, message_id=st["message_id"])
 
     # --- Outbound — send / edit / send_image / send_voice / … ---
     async def send(
         self, chat_id: str, content: str, reply_to: Optional[str] = None, metadata: Optional[Dict[str, Any]] = None,
     ) -> SendResult:
-        """Send a Feishu message; a turn's final reply rewrites its active status card instead."""
+        """Send a Feishu message; the final reply always goes outside the status card."""
         if not self._client:
             return SendResult(success=False, error="Not connected")
-        finalized = await self._status_card_finalize_if_active(chat_id, content, reply_to, metadata)
-        if finalized is not None:
-            return finalized
+        await self._status_card_finalize_if_active(chat_id, metadata)
         return await self._send_text(chat_id, content, reply_to, metadata)
 
     async def _send_text(
